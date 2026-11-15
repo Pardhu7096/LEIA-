@@ -46,6 +46,7 @@ jobs:
       - run: npm run lint
       - run: npm run test:session
       - run: npm run test:facts
+      - run: node --experimental-strip-types --test tests/roomTours.test.mjs
   web:
     runs-on: ubuntu-latest
     defaults:

@@ -13,6 +13,7 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import { API_URL } from "../context/AuthContext";
 import ContactLEIA from "./ContactLEIA";
+import { chooseTourOption, tourOptions, type RoomTour } from "../lib/roomTours";
 import NearbyPlaces from "./NearbyPlaces";
 import PanoramaView from "./PanoramaView";
 import PropertyGallery from "./PropertyGallery";
@@ -47,8 +48,8 @@ export default function PropertyView({ property, messages, loading, error, onAsk
   const [input, setInput] = useState("");
   const [nearbyOpened, setNearbyOpened] = useState(false);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const [roomTours, setRoomTours] = useState<{ id: string; room: string; tour: string }[]>([]);
-  const [selectedRoom, setSelectedRoom] = useState<string | null>(null);
+  const [roomTours, setRoomTours] = useState<RoomTour[]>([]);
+  const [selectedTour, setSelectedTour] = useState<string | null>(null);
   const [tourError, setTourError] = useState("");
   useEffect(() => {
     if (property.isSample) return;
@@ -62,8 +63,9 @@ export default function PropertyView({ property, messages, loading, error, onAsk
       .catch(() => { if (!controller.signal.aborted) setTourError("Room tours are unavailable. Try again later."); });
     return () => controller.abort();
   }, [property.id, property.isSample]);
-  const roomTour = roomTours.find((entry) => entry.id === selectedRoom) ?? roomTours[0];
-  const tour = property.isSample ? sampleTour : roomTour ? `${API_URL}${roomTour.tour}` : property.tour;
+  const options = property.isSample ? [] : tourOptions(API_URL, roomTours, property.tour);
+  const activeTour = chooseTourOption(options, selectedTour);
+  const tour = property.isSample ? sampleTour : activeTour?.url;
 
   async function ask() {
     const question = input.trim();
@@ -124,18 +126,18 @@ export default function PropertyView({ property, messages, loading, error, onAsk
               {property.isSample ? (
                 <Text style={tourStyles.notice}>Sample panorama — unrelated to this property.</Text>
               ) : null}
-              {roomTours.length > 0 ? (
+              {options.length > 1 ? (
                 <ScrollView horizontal style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 8, padding: 8 }}>
-                  {roomTours.map((entry) => (
-                    <Pressable key={entry.id} accessibilityRole="button" accessibilityState={{ selected: roomTour?.id === entry.id }}
-                      onPress={() => setSelectedRoom(entry.id)} style={tourStyles.close}>
-                      <Text style={tourStyles.closeText}>{entry.room}</Text>
+                  {options.map((entry) => (
+                    <Pressable key={entry.id} accessibilityRole="button" accessibilityState={{ selected: activeTour?.id === entry.id }}
+                      onPress={() => setSelectedTour(entry.id)} style={tourStyles.close}>
+                      <Text style={tourStyles.closeText}>{entry.label}</Text>
                     </Pressable>
                   ))}
                 </ScrollView>
               ) : null}
               <View style={tourStyles.viewer}>
-                <PanoramaView key={roomTour?.id ?? "legacy"} uri={tour} />
+                <PanoramaView key={activeTour?.id ?? "sample"} uri={tour} />
               </View>
               <Text style={tourStyles.help}>Drag to look around. Use + and − to zoom.</Text>
             </>
