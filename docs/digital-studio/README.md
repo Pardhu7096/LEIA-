@@ -9,8 +9,9 @@ the LEIA repository and shares its PostgreSQL database, authentication and RBAC.
 | [SCHEMA.md](SCHEMA.md) | `outbox_events`, `marketing_jobs`, `marketing_job_transitions` |
 | [API.md](API.md) | `/staff/marketing` endpoints and permissions |
 | [ROADMAP.md](ROADMAP.md) | Remaining milestones M2–M7 |
+| [REEL_MVP.md](REEL_MVP.md) | Local reel generation: script, voice, captions, FFmpeg, QC |
 
-## Status (M1)
+## Status
 
 | Component | State |
 |---|---|
@@ -20,7 +21,9 @@ the LEIA repository and shares its PostgreSQL database, authentication and RBAC.
 | Reconciler for missed jobs (API + CLI) | Implemented, tested |
 | Job status tracking, transition history, retry, cancel | Implemented, tested |
 | RBAC: agents see own listings' jobs; admins manage all | Implemented, tested |
-| Render worker, voiceover, captions, dashboard, publishing | Not started (see roadmap) |
+| M2: walkthrough upload (R2), verified agent phone, `/studio/` workspace | Implemented, deployed |
+| Local reel generation: 3C script, voice providers, Telugu/English captions, FFmpeg 9:16 render, QC | Implemented, tested with placeholder assets (see REEL_MVP.md) |
+| Render worker on the server, preview/approve in `/studio/`, social publishing | Not started; MVP posts manually via Metricool after human review |
 
 An earlier "Video Studio M1" (reported as `tools/leia_video_studio/`, 228 tests)
 could not be found on any accessible machine or repository and is **not** part of

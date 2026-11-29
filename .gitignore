@@ -23,6 +23,17 @@ studio-media/
 *.mov
 *.wav
 *.mp3
+*.m4a
+studio-renders/
+LEIA-studio-tools/
+# Reel pipeline tools and outputs live outside the repo (docs/digital-studio/REEL_MVP.md).
+ffmpeg*.exe
+ffprobe*.exe
+ffmpeg-*-essentials_build/
+*.ttf
+*.otf
+reel.srt
+TEST_PLACEHOLDER
 
 # Android signing material and build outputs: never commit (public repo).
 *.jks
