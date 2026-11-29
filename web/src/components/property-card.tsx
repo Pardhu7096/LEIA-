@@ -1,22 +1,17 @@
 import Image from "next/image";
+import Link from "next/link";
 import type { PublicProperty } from "@/lib/properties";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
 
-const currency = new Intl.NumberFormat("en-IN", {
-  style: "currency",
-  currency: "INR",
-  minimumFractionDigits: 0,
-  maximumFractionDigits: 2,
-});
-const number = new Intl.NumberFormat("en-IN");
+import { formatNumber, formatPrice } from "@/lib/property-display";
 
 export function PropertyCard({ property, eagerCover }: { property: PublicProperty; eagerCover: boolean }) {
   const facts = [
     property.bedrooms !== null && property.property_type !== "plot"
-      ? { label: "Bedrooms", value: number.format(property.bedrooms) }
+      ? { label: "Bedrooms", value: formatNumber(property.bedrooms) }
       : null,
     property.area_sqft !== null
-      ? { label: "Area", value: `${number.format(property.area_sqft)} sq ft` }
+      ? { label: "Area", value: `${formatNumber(property.area_sqft)} sq ft` }
       : null,
     property.facing ? { label: "Facing", value: facingDirections[property.facing] } : null,
   ].filter((fact) => fact !== null);
@@ -41,10 +36,15 @@ export function PropertyCard({ property, eagerCover }: { property: PublicPropert
       </div>
       <div className="flex flex-1 flex-col p-5 sm:p-6">
         <p className="text-xs font-semibold tracking-wide text-brand">{propertyTypes[property.property_type]}</p>
-        <h3 className="mt-2 break-words font-display text-[1.65rem] leading-tight tracking-tight">{property.title}</h3>
+        <h3 className="mt-2 break-words font-display text-[1.65rem] leading-tight tracking-tight">
+          <Link href={`/properties/${encodeURIComponent(property.id)}`} prefetch={false}
+            className="text-brand underline decoration-brand/30 underline-offset-4 hover:decoration-brand">
+            {property.title}
+          </Link>
+        </h3>
         {property.location && <p className="mt-1.5 break-words text-sm text-muted">{property.location}</p>}
         {property.price !== null && (
-          <p className="mt-5 text-xl font-semibold tracking-tight text-brand">{currency.format(property.price)}</p>
+          <p className="mt-5 text-xl font-semibold tracking-tight text-brand">{formatPrice(property.price)}</p>
         )}
         {!!facts.length && (
           <dl className="mt-auto flex flex-wrap gap-x-5 gap-y-3 pt-5">

@@ -18,7 +18,7 @@ type PropertyResult =
   | { status: "ready"; properties: PublicProperty[] }
   | { status: "unavailable" };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
@@ -29,7 +29,7 @@ function isNullableNumber(value: unknown): value is number | null {
 const COVER_PATH = /^\/property-media\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const LISTINGS_TIMEOUT_MS = 75_000;
 
-function parsePublicProperty(value: unknown, origin: URL): PublicProperty {
+export function parsePublicProperty(value: unknown, origin: URL): PublicProperty {
   if (!isRecord(value)) throw new Error("Invalid property record");
 
   const { id, title, location, price, bedrooms, area_sqft, property_type, image, facing } = value;
@@ -54,29 +54,36 @@ function parsePublicProperty(value: unknown, origin: URL): PublicProperty {
   return { id, title, location, price, bedrooms, area_sqft, property_type, imageUrl, facing: direction };
 }
 
+export async function requestPublicProperties(path: string, query?: URLSearchParams) {
+  const origin = new URL(process.env.LEIA_API_ORIGIN ?? "");
+  const localHttp =
+    origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
+  if (
+    (!localHttp && origin.protocol !== "https:") ||
+    origin.username ||
+    origin.password ||
+    origin.pathname !== "/" ||
+    origin.search ||
+    origin.hash
+  ) {
+    throw new Error("Invalid properties API origin");
+  }
+
+  const url = new URL(origin);
+  url.pathname = path;
+  if (query) url.search = query.toString();
+  const response = await fetch(url, {
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(LISTINGS_TIMEOUT_MS),
+  });
+
+  return { response, origin };
+}
+
 export async function getPublicProperties(filters: PropertyFilters): Promise<PropertyResult> {
   try {
-    const origin = new URL(process.env.LEIA_API_ORIGIN ?? "");
-    const localHttp =
-      origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
-    if (
-      (!localHttp && origin.protocol !== "https:") ||
-      origin.username ||
-      origin.password ||
-      origin.pathname !== "/" ||
-      origin.search ||
-      origin.hash
-    ) {
-      return { status: "unavailable" };
-    }
-
-    const url = new URL("/properties", origin);
-    url.search = propertyQuery(filters).toString();
-    const response = await fetch(url, {
-      cache: "no-store",
-      redirect: "error",
-      signal: AbortSignal.timeout(LISTINGS_TIMEOUT_MS),
-    });
+    const { response, origin } = await requestPublicProperties("/properties", propertyQuery(filters));
     if (!response.ok) {
       console.warn("LEIA properties API returned HTTP %d", response.status);
       return { status: "unavailable" };

@@ -1930,6 +1930,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
     import main
     import nearby_places
     import property_media
+    import public_properties
 
     connect = database
     filters = {"bedrooms": 3, "location": "Visakhapatnam"}
@@ -1944,7 +1945,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
     monkeypatch.setenv("GOOGLE_ROUTES_API_KEY", "test-only")
     monkeypatch.setattr(groq, "Groq", lambda **kwargs: fake_groq)
     monkeypatch.setattr(main, "client", fake_groq)
-    for module in (main, property_media, auth, nearby_places):
+    for module in (main, property_media, auth, nearby_places, public_properties):
         if hasattr(module, "get_connection"):
             monkeypatch.setattr(module, "get_connection", connect)
     monkeypatch.setattr(
@@ -1982,6 +1983,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
         responses = {
             "GET /properties": http.get("/properties"),
             "GET /properties (filtered)": http.get("/properties", params=filters),
+            "GET property detail": http.get(f"/properties/{pid}"),
             "GET gallery": http.get(f"/properties/{pid}/gallery"),
             "GET panoramas": http.get(f"/properties/{pid}/panoramas"),
             "GET nearby": http.get(f"/properties/{pid}/nearby", params={"category": "schools"}, headers=c),
@@ -1997,6 +1999,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
         for staff_path in (path, "/staff/properties", "/staff/marketing/jobs"):
             assert http.get(staff_path, headers=c).status_code == 403, staff_path
 
+    assert responses["GET property detail"].status_code == 200
     assert responses["GET nearby"].status_code == 200, responses["GET nearby"].text
     assert responses["GET nearby"].json()["places"], "Nearby Places still works"
     assert responses["GET /properties"].status_code == 200
@@ -2005,3 +2008,83 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
         body = response.text
         for secret in (LAT, LNG, "17.98765", "83.12345", "location_source", "location_accuracy", "location_captured"):
             assert secret not in body, f"{label} leaked {secret!r}"
+
+
+def test_public_property_detail_uses_anonymous_allowlist_and_publication_rules(database, monkeypatch):
+    import main
+    import public_properties
+
+    monkeypatch.setattr(public_properties, "get_connection", database)
+    agent = staff(database, "agent")
+    published, draft, submitted, sold, withdrawn, missing = [uuid4() for _ in range(6)]
+    photo, legacy_cover, panorama = [uuid4() for _ in range(3)]
+    with database() as connection:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO public.properties
+                    (id, created_by, title, property_type, status, availability,
+                     address, locality, city, price, bedrooms, area_sqft, facing,
+                     latitude, longitude, project_notes, project_source, amenities)
+                VALUES (%s, %s, 'A public listing', 'flat', %s, %s,
+                        'Private street', 'Madhurawada', 'Visakhapatnam', 6100000, 3,
+                        1050.25, 'northeast', 17.987654, 83.123456,
+                        'Internal project notes', 'owner_reported', ARRAY['garden'])
+                """,
+                [
+                    (published, agent["id"], "approved", "available"),
+                    (draft, agent["id"], "draft", "available"),
+                    (submitted, agent["id"], "submitted", "available"),
+                    (sold, agent["id"], "approved", "sold"),
+                    (withdrawn, agent["id"], "approved", "withdrawn"),
+                ],
+            )
+            cursor.execute(
+                """
+                INSERT INTO public.property_private_details (property_id, owner_email, agent_notes)
+                VALUES (%s, 'private-owner@example.com', 'Internal agent notes')
+                """,
+                (published,),
+            )
+            cursor.executemany(
+                """
+                INSERT INTO public.property_media (id, property_id, kind, room, is_gallery_cover, content)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    (photo, published, "photo", "Living room", True, b"test-photo"),
+                    (legacy_cover, published, "cover", None, False, b"test-cover"),
+                    (panorama, published, "panorama", None, False, b"test-panorama"),
+                ],
+            )
+
+    with TestClient(main.app) as http:
+        response = http.get(f"/properties/{published}")
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == {
+            "id": str(published),
+            "title": "A public listing",
+            "location": "Madhurawada, Visakhapatnam",
+            "price": 6100000,
+            "property_type": "flat",
+            "bedrooms": 3,
+            "area_sqft": 1050.25,
+            "facing": "northeast",
+            "amenities": ["garden"],
+            "amenity_source": "owner_reported",
+            "image": f"/property-media/{photo}",
+            "gallery": [{"id": str(photo), "room": "Living room", "image": f"/property-media/{photo}"}],
+        }
+        for property_id in (draft, submitted, sold, withdrawn, missing):
+            response = http.get(f"/properties/{property_id}")
+            assert response.status_code == 404
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {"detail": "Property not found."}
+        assert http.get("/properties/not-a-uuid").status_code == 404
+
+        with database() as connection:
+            connection.execute("DELETE FROM public.property_media WHERE id = %s", (photo,))
+        fallback = http.get(f"/properties/{published}").json()
+        assert fallback["image"] == f"/property-media/{legacy_cover}"
+        assert fallback["gallery"] == []
