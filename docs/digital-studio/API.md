@@ -55,3 +55,17 @@ version. Idempotent. Response `{"created": 0}`.
 `POST /staff/properties/{id}/approve` is unchanged for callers. It now also
 writes a `property.published` event and a queued job; any failure there is
 swallowed and logged, and the approval still succeeds.
+
+## Render review endpoints (migration 016)
+
+| Method and path | Role | Purpose |
+|---|---|---|
+| `GET /jobs/{job_id}/renders` | staff (agents: own listings) | Render attempts, review state, QC verdict |
+| `POST /renders/{render_id}/approve` `{"version", "replace"}` | admin | Approve; `replace: true` supersedes the current approved render |
+| `POST /renders/{render_id}/reject` `{"version", "regenerate", "note"}` | admin | Reject; optionally queue a new render |
+| `POST /jobs/{job_id}/regenerate` `{"version"}` | admin | `approved → queued`; the approved render stays current |
+| `POST /renders/{render_id}/link` `{"purpose": "preview" \| "download"}` | admin; agent for own approved render | 5-minute private URL after eligibility checks |
+| `GET /studio/metrics` | admin | Queue, durations, failure rate, narration cost |
+| `GET /studio-files/{token}` | signed token | Local-storage file delivery (local runs only) |
+
+Rules, status codes and link lifetime: [WORKFLOW.md](WORKFLOW.md).

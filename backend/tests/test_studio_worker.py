@@ -1,0 +1,657 @@
+"""Digital Studio render worker and review workflow (migration 016).
+
+Integration tests need TEST_DATABASE_URL pointing at an empty, local, disposable
+database named leia_studio_worker_test (conftest.py blocks every other
+connection). Storage is a LocalStorage folder under pytest's tmp_path. The
+renderer is replaced by a fast fake except in the FFmpeg end-to-end test.
+"""
+
+import os
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from psycopg.rows import dict_row
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import auth  # noqa: E402
+import crm  # noqa: E402
+import marketing_jobs  # noqa: E402
+import migrate_crm  # noqa: E402
+import studio_review  # noqa: E402
+import studio_storage  # noqa: E402
+import studio_worker as worker  # noqa: E402
+from auth import create_access_token  # noqa: E402
+from studio_render.pipeline import RenderResult  # noqa: E402
+from studio_render.script import ScriptError, build_script  # noqa: E402
+from studio_render.storage_keys import parse_render_key, render_key  # noqa: E402
+from studio_render.tools import ToolError  # noqa: E402
+
+ALLOWED_DATABASES = {"leia_studio_worker_test"}
+
+
+# ------------------------------------------------------------------ unit tests
+
+
+def test_render_keys_are_per_attempt():
+    job, attempt = uuid4(), uuid4()
+    key = render_key(job, attempt, "mp4")
+    assert key == f"renders/{job}/{attempt}.mp4"
+    assert parse_render_key(key) == (job, attempt, "mp4")
+    assert parse_render_key("renders/x/y.mp4") is None
+    assert parse_render_key(f"walkthroughs/{attempt}.mp4") is None
+    with pytest.raises(ValueError):
+        render_key(job, attempt, "exe")
+
+
+def test_backoff_is_bounded():
+    low = SimpleNamespace(uniform=lambda a, b: a)
+    high = SimpleNamespace(uniform=lambda a, b: b)
+    assert worker.backoff_seconds(1, low) == 60
+    assert worker.backoff_seconds(2, low) == 240
+    assert worker.backoff_seconds(10, high) == int(1800 * 1.2)
+
+
+def test_cleanup_decisions():
+    now = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+    hour, day, month = timedelta(hours=1), timedelta(hours=24), timedelta(days=30)
+
+    def decide(row, age=timedelta(days=90)):
+        return worker.should_delete(row, now - age, now, hour, day, month)
+
+    def row(status, review=None, finished=None, reviewed=None):
+        return {"id": uuid4(), "status": status, "review_status": review,
+                "finished_at": finished, "reviewed_at": reviewed}
+
+    old, recent = now - timedelta(days=60), now - timedelta(minutes=5)
+    assert decide(row("running")) == (False, False)
+    assert decide(row("succeeded", "pending_review", old, None)) == (False, False)
+    assert decide(row("succeeded", "approved", old, old)) == (False, False)
+    assert decide(row("abandoned", None, recent)) == (False, True)
+    assert decide(row("abandoned", None, old)) == (True, True)
+    assert decide(row("failed", None, old)) == (True, True)
+    assert decide(row("succeeded", "rejected", old, recent)) == (False, True)
+    assert decide(row("succeeded", "superseded", old, old)) == (True, True)
+    assert decide(None, timedelta(hours=2)) == (False, False)  # unknown key, still young
+    assert decide(None, timedelta(days=2)) == (True, False)
+
+
+def test_local_links_are_signed_and_expire(tmp_path):
+    key = f"renders/{uuid4()}/{uuid4()}.mp4"
+    token, expires = studio_storage.sign_local(key, "inline", "a.mp4", ttl=300)
+    assert studio_storage.verify_local(token)["k"] == key
+    with pytest.raises(studio_storage.StorageError, match="expired"):
+        studio_storage.verify_local(token, now=expires + 1)
+    payload, signature = token.split(".")
+    forged = studio_storage._b64(b'{"k":"renders/x","e":9999999999,"d":"inline","n":"a"}')
+    with pytest.raises(studio_storage.StorageError):
+        studio_storage.verify_local(f"{forged}.{signature}")
+    with pytest.raises(studio_storage.StorageError):
+        studio_storage.LocalStorage(tmp_path).path("../escape.mp4")
+
+
+def test_worker_refuses_remote_targets(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@db.example.com/leia")
+    monkeypatch.setenv("STUDIO_STORAGE", "local")
+    with pytest.raises(SystemExit, match="non-local"):
+        worker.check_targets(False, False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@localhost/leia_demo")
+    monkeypatch.setenv("STUDIO_STORAGE", "s3")
+    with pytest.raises(SystemExit, match="remote storage"):
+        worker.check_targets(False, False)
+    monkeypatch.setenv("STUDIO_STORAGE", "local")
+    worker.check_targets(False, False)
+
+
+def test_cli_refuses_output_inside_repo():
+    from studio_render.cli import check_output_dir
+    from studio_render.compose import ComposeError
+
+    repo = Path(__file__).resolve().parents[2]
+    with pytest.raises(ComposeError):
+        check_output_dir(repo / "backend" / "renders")
+    check_output_dir(repo / "studio-renders" / "x")
+
+
+# ------------------------------------------------------------------ setup
+
+
+@pytest.fixture(scope="module")
+def database():
+    url = os.getenv("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to an isolated disposable database.")
+
+    def connect():
+        return psycopg.connect(url, row_factory=dict_row)
+
+    with connect() as connection:
+        name = connection.execute("SELECT current_database() AS name").fetchone()["name"]
+        if name not in ALLOWED_DATABASES:
+            pytest.fail("Use an explicitly allowed disposable test database.")
+        if connection.execute("SELECT to_regclass('public.users') AS t").fetchone()["t"]:
+            pytest.fail("TEST_DATABASE_URL must point to an empty disposable database.")
+        connection.execute("""CREATE TABLE public.users (
+            id UUID PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL,
+            role TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);""")
+    patched = (auth, crm, marketing_jobs, migrate_crm, studio_review, worker)
+    originals = [module.get_connection for module in patched]
+    try:
+        for module in patched:
+            module.get_connection = connect
+        migrate_crm.migrate()
+        migrate_crm.migrate()  # tracked rerun (including 016) must be harmless
+        yield connect
+    finally:
+        for module, original in zip(patched, originals):
+            module.get_connection = original
+
+
+@pytest.fixture
+def storage(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_STORAGE", "local")
+    monkeypatch.setenv("STUDIO_LOCAL_STORAGE_DIR", str(tmp_path / "store"))
+    monkeypatch.delenv("MARKETING_JOBS_ENABLED", raising=False)
+    return studio_storage.get_storage()
+
+
+@pytest.fixture
+def quiet_queue(database):
+    """Each test starts with nothing queued or processing from earlier tests."""
+    with database() as connection:
+        connection.execute("""UPDATE marketing_jobs SET status = 'cancelled', current_attempt_id = NULL,
+                                  locked_by = NULL, locked_until = NULL
+                              WHERE status IN ('queued', 'processing', 'awaiting_review', 'approved');""")
+
+
+@pytest.fixture(scope="module")
+def http(database):
+    app = FastAPI()
+    app.include_router(crm.router)
+    app.include_router(marketing_jobs.router)
+    app.include_router(studio_review.router)
+    app.include_router(studio_review.files_router)
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.fixture
+def settings(tmp_path):
+    logo = tmp_path / "test-logo-NOT-OFFICIAL.png"
+    logo.write_bytes(b"logo")
+    return worker.Settings(logo=logo, fonts_dir=tmp_path, voice="silent")
+
+
+def make_user(connect, role):
+    user = {"id": uuid4(), "name": f"Test {role}", "email": f"{uuid4()}@example.com", "role": role}
+    with connect() as connection:
+        connection.execute("INSERT INTO users (id, name, email, role) VALUES (%s, %s, %s, %s)",
+                           (user["id"], user["name"], user["email"], user["role"]))
+    return user
+
+
+def headers(user):
+    return {"Authorization": f"Bearer {create_access_token(user['id'])['access_token']}"}
+
+
+def jpeg():
+    out = BytesIO()
+    Image.new("RGB", (64, 64), (20, 120, 80)).save(out, format="JPEG")
+    return out.getvalue()
+
+
+LISTING = {
+    "title": "TEST Worker Residency", "property_type": "flat", "facing": "east",
+    "locality": "Madhurawada", "city": "Visakhapatnam", "price": 6500000, "area_sqft": 1180,
+    "bedrooms": 2, "listing_consent": True,
+}
+
+
+def approved_listing(database, http, storage, agent, admin):
+    """Draft with a cover, a photo, a walkthrough object and a verified phone, then approve."""
+    created = http.post("/staff/properties", json=LISTING, headers=headers(agent))
+    assert created.status_code == 201, created.text
+    listing = created.json()
+    walk = uuid4()
+    with database() as connection:
+        connection.execute("INSERT INTO property_media (id, property_id, kind, content) VALUES (%s, %s, 'cover', %s)",
+                           (uuid4(), listing["id"], jpeg()))
+        connection.execute(
+            "INSERT INTO property_media (id, property_id, kind, room, content) VALUES (%s, %s, 'photo', 'Living', %s)",
+            (uuid4(), listing["id"], jpeg()))
+        connection.execute(
+            "INSERT INTO studio_walkthroughs (id, property_id, uploaded_by, bytes) VALUES (%s, %s, %s, 10)",
+            (walk, listing["id"], agent["id"]))
+        connection.execute(
+            """UPDATE users SET studio_phone = '+919876543210', studio_phone_verified_at = now(),
+                   studio_phone_verified_by = %s WHERE id = %s""", (admin["id"], agent["id"]))
+    source = storage.root / "walk.mp4"
+    source.write_bytes(b"walkthrough-bytes")
+    storage.put_file(f"walkthroughs/{walk}.mp4", source, "video/mp4", "x")
+    submitted = http.post(f"/staff/properties/{listing['id']}/submit", json={"version": listing["version"]},
+                          headers=headers(agent))
+    assert submitted.status_code == 200, submitted.text
+    approved = http.post(f"/staff/properties/{listing['id']}/approve",
+                         json={"version": submitted.json()["version"]}, headers=headers(admin))
+    assert approved.status_code == 200, approved.text
+    with database() as connection:
+        job = connection.execute("SELECT * FROM marketing_jobs WHERE property_id = %s",
+                                 (listing["id"],)).fetchone()
+    assert job["status"] == "queued"
+    return listing, job
+
+
+@pytest.fixture
+def fake_render(monkeypatch):
+    """Fast stand-in for the FFmpeg pipeline. Records the media it was given."""
+    seen = {}
+
+    def render(snapshot, *, media_dir, logo, fonts_dir, provider, run_dir, test_assets, should_abort):
+        seen["media"] = sorted(p.name for p in Path(media_dir).iterdir())
+        seen["test_assets"] = test_assets
+        if seen.get("raise"):
+            raise seen["raise"]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        output = run_dir / "reel.mp4"
+        output.write_bytes(b"fake-reel-" + uuid4().bytes)
+        output.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nx\n", encoding="utf-8")
+        report = {"passed": True, "publishable": not test_assets, "checks": [],
+                  "verdict": "INTERNAL TEST ONLY" if test_assets else "ok", "timeline_seconds": 24.5}
+        return RenderResult(output, output.with_suffix(".srt"), build_script(snapshot), report, {},
+                            provider.name, 225, 0)
+
+    monkeypatch.setattr(worker, "render_reel", render)
+    return seen
+
+
+def job_row(database, job_id):
+    with database() as connection:
+        return connection.execute("SELECT * FROM marketing_jobs WHERE id = %s", (job_id,)).fetchone()
+
+
+def render_row(database, render_id):
+    with database() as connection:
+        return connection.execute("SELECT * FROM marketing_renders WHERE id = %s", (render_id,)).fetchone()
+
+
+def expire(database, job_id):
+    with database() as connection:
+        connection.execute("UPDATE marketing_jobs SET locked_until = clock_timestamp() - interval '1 second' "
+                           "WHERE id = %s", (job_id,))
+
+
+def make_due(database, job_id):
+    with database() as connection:
+        connection.execute("UPDATE marketing_jobs SET next_attempt_at = NULL WHERE id = %s", (job_id,))
+
+
+def render_once(database, storage, settings, job_id, hooks=None):
+    claim = worker.claim("test-worker")
+    assert claim is not None and claim.job_id == job_id
+    return claim, worker.process(claim, storage, settings, hooks=hooks)
+
+
+# ------------------------------------------------------------------ worker
+
+
+def test_happy_path_uploads_verifies_and_waits_for_review(database, http, storage, settings, fake_render,
+                                                          quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    listing, job = approved_listing(database, http, storage, agent, admin)
+    claim, outcome = render_once(database, storage, settings, job["id"])
+    assert outcome == "awaiting_review"
+    assert fake_render["test_assets"] is True  # placeholder logo detected
+    assert len(fake_render["media"]) == 3  # cover + photo + walkthrough, named by media id
+    render = render_row(database, claim.attempt_id)
+    assert render["status"] == "succeeded" and render["review_status"] == "pending_review"
+    assert render["object_key"] == render_key(job["id"], claim.attempt_id, "mp4")
+    assert storage.sha256(render["object_key"]) == (render["sha256"], render["bytes"])
+    assert storage.exists(render["captions_key"])
+    assert len(render["input_fingerprint"]) == 64 and render["narration_chars"] == 225
+    current = job_row(database, job["id"])
+    assert current["status"] == "awaiting_review" and current["current_attempt_id"] is None
+    assert current["locked_until"] is None and current["attempts"] == 1
+    with database() as connection:
+        history = [r["to_status"] for r in connection.execute(
+            "SELECT to_status FROM marketing_job_transitions WHERE job_id = %s ORDER BY created_at",
+            (job["id"],)).fetchall()]
+    assert history == ["queued", "processing", "awaiting_review"]
+
+
+def test_concurrent_claims_never_share_a_job(database, http, storage, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    jobs = {approved_listing(database, http, storage, agent, admin)[1]["id"] for _ in range(6)}
+    claims, lock = [], threading.Lock()
+
+    def drain(index):
+        while True:
+            found = worker.claim(f"w{index}")
+            if found is None:
+                return
+            with lock:
+                claims.append(found)
+
+    threads = [threading.Thread(target=drain, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(c.job_id for c in claims) == sorted(jobs)
+    assert len({c.attempt_id for c in claims}) == len(jobs)
+    for found in claims:
+        row = job_row(database, found.job_id)
+        assert row["status"] == "processing" and row["current_attempt_id"] == found.attempt_id
+
+
+def test_expired_lease_blocks_completion_before_reaping(database, http, storage, settings, fake_render,
+                                                        quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job = approved_listing(database, http, storage, agent, admin)
+    claim = worker.claim("slow-worker")
+    expire(database, job["id"])
+    with pytest.raises(worker.LeaseLost):
+        worker.heartbeat(claim)
+    assert worker.process(claim, storage, settings) == "lease_lost"
+    render = render_row(database, claim.attempt_id)
+    assert render["status"] == "abandoned" and render["object_key"] is None  # nothing uploaded
+    assert list(storage.list("renders/")) == []
+    assert job_row(database, job["id"])["status"] == "processing"  # not reaped yet
+    assert worker.reap() == 1
+    reaped = job_row(database, job["id"])
+    assert reaped["status"] == "queued" and reaped["next_attempt_at"] > datetime.now(timezone.utc)
+    assert reaped["current_attempt_id"] is None
+
+
+def test_stale_completion_after_reclaim_commits_nothing(database, http, storage, settings, fake_render,
+                                                        quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job = approved_listing(database, http, storage, agent, admin)
+    first = worker.claim("worker-a")
+    reclaimed = {}
+
+    def lose_lease_and_reclaim():
+        expire(database, job["id"])
+        worker.reap()
+        make_due(database, job["id"])
+        reclaimed["claim"] = worker.claim("worker-b")
+
+    assert worker.process(first, storage, settings, hooks={"before_commit": lose_lease_and_reclaim}) == "lease_lost"
+    second = reclaimed["claim"]
+    assert second.attempt_id != first.attempt_id and second.attempt_no == 2
+    stale = render_row(database, first.attempt_id)
+    assert stale["status"] == "abandoned" and stale["review_status"] is None
+    assert storage.exists(stale["object_key"])  # uploaded, never committed: an owned orphan
+    assert job_row(database, job["id"])["current_attempt_id"] == second.attempt_id
+    assert worker.process(second, storage, settings) == "awaiting_review"
+    assert render_row(database, second.attempt_id)["review_status"] == "pending_review"
+    counts = worker.cleanup(storage, abandoned_grace=timedelta(0))
+    assert not storage.exists(stale["object_key"])
+    assert storage.exists(render_row(database, second.attempt_id)["object_key"])
+    assert counts["deleted"] >= 2  # stale mp4 + srt
+    assert render_row(database, first.attempt_id)["purged_at"] is not None
+
+
+class Crash(BaseException):
+    """Simulates the worker process dying (not caught by the worker's handlers)."""
+
+
+def test_crash_after_upload_recovers_and_cleans_up(database, http, storage, settings, fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job = approved_listing(database, http, storage, agent, admin)
+    claim = worker.claim("crashing-worker")
+
+    def crash():
+        raise Crash()
+
+    with pytest.raises(Crash):
+        worker.process(claim, storage, settings, hooks={"after_upload": crash})
+    orphan = render_row(database, claim.attempt_id)
+    assert orphan["status"] == "running" and storage.exists(orphan["object_key"])
+    # While the attempt is running, cleanup must keep its object.
+    worker.cleanup(storage, abandoned_grace=timedelta(0), orphan_grace=timedelta(0))
+    assert storage.exists(orphan["object_key"])
+    expire(database, job["id"])
+    assert worker.reap() == 1
+    assert render_row(database, claim.attempt_id)["status"] == "abandoned"
+    make_due(database, job["id"])
+    new_claim, outcome = render_once(database, storage, settings, job["id"])
+    assert outcome == "awaiting_review" and new_claim.attempt_no == 2
+    worker.cleanup(storage, abandoned_grace=timedelta(0))
+    assert not storage.exists(orphan["object_key"])
+    assert storage.exists(render_row(database, new_claim.attempt_id)["object_key"])
+
+
+def test_bounded_retries_and_permanent_failures(database, http, storage, settings, fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job = approved_listing(database, http, storage, agent, admin)
+    fake_render["raise"] = ToolError("ffmpeg failed (1)")
+    outcomes = []
+    for _ in range(3):
+        make_due(database, job["id"])
+        outcomes.append(render_once(database, storage, settings, job["id"])[1])
+    assert outcomes == ["queued", "queued", "failed"]
+    failed = job_row(database, job["id"])
+    assert failed["attempts"] == 3 and "ToolError" in failed["last_error"]
+    assert worker.claim("w") is None  # failed jobs are never claimed
+
+    _, other = approved_listing(database, http, storage, agent, admin)
+    fake_render["raise"] = ScriptError("Missing verified facts: price")
+    assert render_once(database, storage, settings, other["id"])[1] == "failed"  # no retry
+    assert job_row(database, other["id"])["attempts"] == 1
+
+
+def test_withdrawn_listing_is_not_claimed(database, http, storage, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    listing, job = approved_listing(database, http, storage, agent, admin)
+    with database() as connection:
+        connection.execute("UPDATE properties SET availability = 'sold' WHERE id = %s", (listing["id"],))
+    assert worker.claim("w") is None
+    assert job_row(database, job["id"])["status"] == "cancelled"
+
+
+# ------------------------------------------------------------------ review API
+
+
+def rendered_job(database, http, storage, settings, agent, admin):
+    listing, job = approved_listing(database, http, storage, agent, admin)
+    claim, outcome = render_once(database, storage, settings, job["id"])
+    assert outcome == "awaiting_review"
+    return listing, job_row(database, job["id"]), claim.attempt_id
+
+
+def link(http, user, render_id, purpose="preview"):
+    return http.post(f"/staff/marketing/renders/{render_id}/link", json={"purpose": purpose}, headers=headers(user))
+
+
+def test_review_permissions_preview_approve_download(database, http, storage, settings, fake_render, quiet_queue):
+    agent, other, admin = (make_user(database, r) for r in ("agent", "agent", "admin"))
+    customer = make_user(database, "customer")
+    _, job, render_id = rendered_job(database, http, storage, settings, agent, admin)
+
+    assert http.get(f"/staff/marketing/jobs/{job['id']}/renders").status_code == 401
+    assert http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(customer)).status_code == 403
+    assert http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(other)).json() == []
+    assert len(http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(agent)).json()) == 1
+    assert link(http, other, render_id).status_code == 404
+    assert link(http, agent, render_id).status_code == 403  # agents only get approved reels
+    body = {"version": job["version"]}
+    assert http.post(f"/staff/marketing/renders/{render_id}/approve", json=body,
+                     headers=headers(agent)).status_code == 403
+
+    preview = link(http, admin, render_id)
+    assert preview.status_code == 200, preview.text
+    data = preview.json()
+    assert data["ttl_seconds"] == 300 and data["internal_test"] is True
+    assert data["filename"].startswith("INTERNAL-TEST-leia-")
+    fetched = http.get(data["url"])
+    assert fetched.status_code == 200 and fetched.content.startswith(b"fake-reel-")
+    assert fetched.headers["content-disposition"].startswith("inline")
+    assert http.get(data["url"] + "x").status_code == 404  # tampered token
+
+    stale = http.post(f"/staff/marketing/renders/{render_id}/approve", json={"version": job["version"] - 1},
+                      headers=headers(admin))
+    assert stale.status_code == 409
+    approved = http.post(f"/staff/marketing/renders/{render_id}/approve", json=body, headers=headers(admin))
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["changed"] is True and approved.json()["job"]["status"] == "approved"
+    again = http.post(f"/staff/marketing/renders/{render_id}/approve", json=body, headers=headers(admin))
+    assert again.status_code == 200 and again.json()["changed"] is False  # repeat approval is safe
+
+    download = link(http, agent, render_id, "download")
+    assert download.status_code == 200
+    got = http.get(download.json()["url"])
+    assert got.status_code == 200 and got.headers["content-disposition"].startswith("attachment")
+
+
+def test_concurrent_approval_of_one_render(database, http, storage, settings, fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job, render_id = rendered_job(database, http, storage, settings, agent, admin)
+    results = []
+    from fastapi import Response
+
+    def approve():  # each thread runs the real handler on its own database connection
+        outcome = studio_review.approve_render(render_id, studio_review.Approve(version=job["version"]),
+                                               Response(), user=admin)
+        results.append((200, outcome["changed"]))
+
+    threads = [threading.Thread(target=approve) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results, key=str) == sorted([(200, True)] + [(200, False)] * 3, key=str)
+    with database() as connection:
+        approved = connection.execute("SELECT count(*) AS n FROM marketing_renders WHERE job_id = %s "
+                                      "AND review_status = 'approved'", (job["id"],)).fetchone()["n"]
+    assert approved == 1
+
+
+def test_replacement_requires_explicit_approval_and_keeps_current(database, http, storage, settings,
+                                                                  fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job, first = rendered_job(database, http, storage, settings, agent, admin)
+    approve = lambda rid, version, replace=False: http.post(  # noqa: E731
+        f"/staff/marketing/renders/{rid}/approve", json={"version": version, "replace": replace},
+        headers=headers(admin))
+    assert approve(first, job["version"]).status_code == 200
+
+    # Regenerate: a new render cycle with its own retry budget; the approved render stays current.
+    job = job_row(database, job["id"])
+    regen = http.post(f"/staff/marketing/jobs/{job['id']}/regenerate", json={"version": job["version"]},
+                      headers=headers(admin))
+    assert regen.status_code == 200 and regen.json()["status"] == "queued"
+    assert job_row(database, job["id"])["attempts"] == 0
+    second_claim, _ = render_once(database, storage, settings, job["id"])
+    second = second_claim.attempt_id
+    job = job_row(database, job["id"])
+    assert link(http, agent, first, "download").status_code == 200  # still downloadable
+    refused = approve(second, job["version"])
+    assert refused.status_code == 409 and "replace" in refused.json()["detail"]
+
+    # Reject the replacement: the job returns to approved with the first render current.
+    rejected = http.post(f"/staff/marketing/renders/{second}/reject", json={"version": job["version"]},
+                         headers=headers(admin))
+    assert rejected.status_code == 200 and rejected.json()["job"]["status"] == "approved"
+    assert render_row(database, first)["review_status"] == "approved"
+    assert link(http, admin, second).status_code == 409  # rejected: no longer available
+
+    # Regenerate again and replace explicitly.
+    job = job_row(database, job["id"])
+    http.post(f"/staff/marketing/jobs/{job['id']}/regenerate", json={"version": job["version"]},
+              headers=headers(admin))
+    third = render_once(database, storage, settings, job["id"])[0].attempt_id
+    job = job_row(database, job["id"])
+    replaced = approve(third, job["version"], replace=True)
+    assert replaced.status_code == 200, replaced.text
+    assert render_row(database, first)["review_status"] == "superseded"
+    assert render_row(database, third)["review_status"] == "approved"
+    assert link(http, agent, first, "download").status_code == 403
+
+    # The database refuses two current approved renders for one listing version.
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with database() as connection:
+            connection.execute("UPDATE marketing_renders SET review_status = 'approved', reviewed_at = now() "
+                               "WHERE id = %s", (first,))
+
+
+def test_reject_and_regenerate_resets_retry_budget(database, http, storage, settings, fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job, render_id = rendered_job(database, http, storage, settings, agent, admin)
+    response = http.post(f"/staff/marketing/renders/{render_id}/reject",
+                         json={"version": job["version"], "regenerate": True, "note": "Wrong pace"},
+                         headers=headers(admin))
+    assert response.status_code == 200 and response.json()["job"]["status"] == "queued"
+    row = job_row(database, job["id"])
+    assert row["attempts"] == 0 and row["last_error"] is None
+    assert render_row(database, render_id)["review_note"] == "Wrong pace"
+    with database() as connection:  # park the requeued job so the next claim takes the new one
+        connection.execute("UPDATE marketing_jobs SET status = 'cancelled' WHERE id = %s", (job["id"],))
+    _, other_job, other_render = rendered_job(database, http, storage, settings, agent, admin)
+    final = http.post(f"/staff/marketing/renders/{other_render}/reject", json={"version": other_job["version"]},
+                      headers=headers(admin))
+    assert final.json()["job"]["status"] == "cancelled"  # nothing approved to fall back to
+
+
+def test_links_recheck_listing_eligibility(database, http, storage, settings, fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    listing, job, render_id = rendered_job(database, http, storage, settings, agent, admin)
+    issued = link(http, admin, render_id).json()["url"]
+    with database() as connection:
+        connection.execute("UPDATE users SET studio_phone = '+919000000000' WHERE id = %s", (agent["id"],))
+    changed = link(http, admin, render_id)
+    assert changed.status_code == 409 and "phone" in changed.json()["detail"]
+    blocked = http.post(f"/staff/marketing/renders/{render_id}/approve", json={"version": job["version"]},
+                        headers=headers(admin))
+    assert blocked.status_code == 409
+    with database() as connection:
+        connection.execute("UPDATE users SET studio_phone = '+919876543210' WHERE id = %s", (agent["id"],))
+        connection.execute("UPDATE properties SET availability = 'sold' WHERE id = %s", (listing["id"],))
+    assert link(http, admin, render_id).status_code == 409
+    assert http.get(issued).status_code == 404  # local links die immediately on withdrawal
+
+
+def test_metrics(database, http, storage, settings, fake_render, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    rendered_job(database, http, storage, settings, agent, admin)
+    assert http.get("/staff/marketing/studio/metrics", headers=headers(agent)).status_code == 403
+    data = http.get("/staff/marketing/studio/metrics", headers=headers(admin)).json()
+    assert data["queue"]["awaiting_review"] >= 1
+    assert data["renders_7d"]["succeeded_7d"] >= 1 and data["renders_7d"]["p50_ms"] is not None
+    assert data["narration_month"]["chars"] >= 225
+
+
+@pytest.mark.skipif(not (os.getenv("LEIA_FFMPEG_DIR") and os.getenv("LEIA_STUDIO_FONTS")),
+                    reason="needs LEIA_FFMPEG_DIR and LEIA_STUDIO_FONTS")
+def test_real_render_through_worker(database, http, storage, tmp_path, quiet_queue):
+    """End to end with FFmpeg: placeholder footage and logo, silent voice."""
+    from studio_render import placeholders
+
+    assets = placeholders.create(tmp_path / "assets")
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    listing, job = approved_listing(database, http, storage, agent, admin)
+    walk = next(m["id"] for m in job["property_snapshot"]["media"] if m["kind"] == "walkthrough")
+    storage.put_file(f"walkthroughs/{walk}.mp4", Path(assets["media_dir"]) / f"{placeholders.IDS['walkthrough']}.mp4",
+                     "video/mp4", "x")
+    with database() as connection:  # use realistic stills instead of tiny squares
+        for row in connection.execute("SELECT id FROM property_media WHERE property_id = %s",
+                                      (listing["id"],)).fetchall():
+            connection.execute("UPDATE property_media SET content = %s WHERE id = %s",
+                               ((Path(assets["media_dir"]) / f"{placeholders.IDS['cover']}.jpg").read_bytes(),
+                                row["id"]))
+    settings = worker.Settings(logo=Path(assets["logo"]), fonts_dir=Path(os.environ["LEIA_STUDIO_FONTS"]),
+                               voice="silent")
+    claim, outcome = render_once(database, storage, settings, job["id"])
+    assert outcome == "awaiting_review", job_row(database, job["id"])["last_error"]
+    render = render_row(database, claim.attempt_id)
+    assert render["qc"]["passed"] is True and render["qc"]["publishable"] is False
+    assert storage.sha256(render["object_key"])[0] == render["sha256"]

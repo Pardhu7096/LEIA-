@@ -37,6 +37,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 #jobs button { width: 100%; display: flex; justify-content: space-between; gap: 12px; text-align: left; }
 #jobs button span { font-weight: 400; flex-shrink: 0; }
 .details { margin-top: 18px; padding-top: 15px; border-top: 1px solid #d6e1d9; overflow-wrap: anywhere; }
+.metrics { font-size: .9rem; margin: 0 0 8px; }
+.renders { margin-top: 16px; display: grid; gap: 12px; }
+.renders h4 { margin: 0; }
+.render { border: 1px solid #d6e1d9; border-radius: 12px; padding: 12px; display: grid; gap: 6px; }
+.render p { margin: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.warning { color: #8b231f; font-weight: 600; }
+.preview { width: 100%; max-width: 270px; aspect-ratio: 9 / 16; background: #000; border-radius: 10px; }
 #notice { padding: 12px; border-radius: 8px; background: #e7efe9; }
 #notice[data-error=true] { color: #8b231f; background: #f9eae7; }
 @media (max-width: 740px) {

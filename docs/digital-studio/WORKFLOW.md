@@ -1,0 +1,159 @@
+# Render, review and download workflow (migration 016)
+
+Approved listing → queued marketing job → local render worker → private MP4 →
+admin preview → approve or reject → download. Posting stays manual (Metricool).
+
+Code: `backend/studio_worker.py`, `backend/studio_review.py`,
+`backend/studio_storage.py`, `backend/studio_render/pipeline.py`,
+`backend/studio_render/storage_keys.py`, Studio UI in `backend/studio_web/`.
+Tests: `backend/tests/test_studio_worker.py`.
+
+## Job states
+
+| From | To | Trigger | Retry budget (`attempts`) |
+|---|---|---|---|
+| `queued` | `processing` | worker claim (new render attempt) | +1 |
+| `processing` | `awaiting_review` | fenced completion after verified upload | unchanged |
+| `processing` | `queued` | transient failure or expired lease, while `attempts < max_attempts` (backoff 60 s × 4ⁿ⁻¹, max 30 min, +0–20 % jitter) | unchanged |
+| `processing` | `failed` | permanent failure (script, media, voice, QC) or retry budget used up | unchanged |
+| `awaiting_review` | `approved` | render approved; or a replacement rejected while an earlier approved render stays current | unchanged |
+| `awaiting_review` | `queued` | reject and regenerate | reset to 0 |
+| `awaiting_review` | `cancelled` | reject with nothing approved | – |
+| `approved` | `queued` | regenerate (approved render stays current) | reset to 0 |
+| `failed` | `queued` | admin retry | reset to 0 |
+
+`attempt_no` on renders keeps counting across cycles (unique per job);
+`attempts` on the job is only the current cycle's retry budget.
+`publishing`/`published` stay unused: approval is not publishing.
+
+## Worker guarantees
+
+- **Atomic claim.** `SELECT … FOR UPDATE SKIP LOCKED` on the oldest due queued job;
+  in the same transaction the job becomes `processing`, gets
+  `current_attempt_id` (the fence), `locked_by` and `locked_until = now() + lease`
+  (default 120 s), and a `marketing_renders` row is created. A job whose listing is
+  no longer approved, available and at the job's version is cancelled instead.
+- **Fence.** Heartbeat (every lease/4), key recording, completion and failure
+  require `current_attempt_id = attempt AND status = 'processing' AND
+  locked_until > now()`. An expired lease therefore blocks completion even
+  before the reaper runs, and a stale worker cannot commit after another
+  worker reclaimed the job.
+- **Reaper.** Expired leases: the attempt becomes `abandoned`, the job is
+  requeued with backoff, or `failed` once `attempts >= max_attempts`.
+- **Upload order.** Render → QC must pass → record `object_key` on the attempt
+  (ownership known) → upload `renders/{job_id}/{attempt_id}.mp4` and `.srt` →
+  read the object back and compare SHA-256 and size → fenced commit
+  (`succeeded`, `pending_review`, job `awaiting_review`).
+- **Crash after upload, before commit:** the attempt stays `running` with its key;
+  the lease expires; the reaper abandons it; the next attempt uses a new key;
+  cleanup deletes the abandoned object.
+- **Cleanup** (`python studio_worker.py --cleanup`) deletes only: objects of
+  `abandoned`/`failed` attempts finished more than 1 h ago; `rejected`/`superseded`
+  renders reviewed more than 30 days ago (row kept, `purged_at` set); unknown
+  keys older than 24 h. It never deletes `running` attempts or renders that are
+  `pending_review` or `approved`.
+
+## Review rules
+
+| Action | Who | Conditions |
+|---|---|---|
+| List renders | admin; agent for own listings | – |
+| Preview / download link | admin: `pending_review` or `approved`; agent: own listing, `approved` only | listing still approved, available and at the render's version; snapshot photos and walkthrough still exist; agent's verified phone unchanged |
+| Approve | admin | job `awaiting_review`, matching job `version`, QC passed, same eligibility checks; `replace: true` required if another render is approved for this listing version |
+| Reject (optionally regenerate) | admin | job `awaiting_review`, matching `version` |
+| Regenerate | admin | job `approved` |
+
+- Repeat approval of an approved render returns 200 with `changed: false`.
+- A partial unique index allows at most one `approved` render per
+  `(property_id, property_version)`; the job row lock serialises approvals.
+- While a replacement is pending, the previously approved render stays
+  approved, previewable and downloadable. Approving the replacement with
+  `replace: true` marks the old one `superseded` in the same transaction.
+- Downloads of placeholder renders are named `INTERNAL-TEST-…mp4`.
+
+## Link lifetime
+
+Links last **5 minutes** (`LINK_TTL_SECONDS = 300`), are generated only after the
+eligibility checks, and are never cached (`Cache-Control: no-store`).
+
+- **R2 (S3) presigned URLs cannot be revoked:** a link issued before a listing is
+  withdrawn keeps working for at most 5 minutes after issue. Rotating the R2
+  access key is the emergency kill switch.
+- **Local storage links** (`/studio-files/{token}`, HMAC-signed) re-check
+  eligibility on every request, so they stop working immediately on withdrawal.
+
+## Metrics and logs
+
+`GET /staff/marketing/studio/metrics` (admin): queue depth (due and total),
+processing, awaiting review, failed, oldest queued age, 7-day succeeded/failed
+counts, failure rate, p50/p95 render time, narration characters and estimated
+rupees this month. The worker writes one JSON line per event to stdout
+(`claimed`, `heartbeat_lost`, `upload_verified`, `completed`, `failed`,
+`reaped`, `stale_attempt`, `cleanup`) with ids, counts and timings only.
+
+## Local fixture demo (disposable database, local storage)
+
+Prerequisites: FFmpeg and fonts as in [REEL_MVP.md](REEL_MVP.md), PostgreSQL 18
+binaries, Git Bash. Nothing here touches staging or R2.
+
+```bash
+# 1. Disposable PostgreSQL on 127.0.0.1:55433 (trust auth, scratch folder)
+BIN="/c/Program Files/PostgreSQL/18/bin"; PG=/d/LEIA-studio-tools/pg-demo
+"$BIN/initdb.exe" -D $PG -U postgres -A trust -E UTF8 --no-locale
+"$BIN/pg_ctl.exe" -D $PG -o "-p 55433 -c listen_addresses=127.0.0.1" -l $PG.log start
+"$BIN/psql.exe" -h 127.0.0.1 -p 55433 -U postgres -c "CREATE DATABASE leia_studio_demo;"
+
+# 2. Environment (local only)
+cd /d/LEIA-studio/backend
+export DATABASE_URL=postgresql://postgres@127.0.0.1:55433/leia_studio_demo \
+  STUDIO_STORAGE=local STUDIO_LOCAL_STORAGE_DIR=D:/LEIA-studio-tools/demo/storage \
+  JWT_SECRET=local-demo-jwt-secret-not-for-production-0123456789 GROQ_API_KEY=local-demo-not-real \
+  LEIA_DB_POOL_ENABLED=0 \
+  LEIA_FFMPEG_DIR=D:/LEIA-studio-tools/ffmpeg-9.1-essentials_build/bin LEIA_STUDIO_FONTS=D:/LEIA-studio-tools/fonts \
+  STUDIO_LOGO_PATH=D:/LEIA-studio-tools/demo/assets/test-logo-NOT-OFFICIAL.png \
+  STUDIO_VOICE=recorded STUDIO_RECORDED_DIR=D:/LEIA-studio-tools/demo/voice
+PY=/d/LEIA/backend/.venv/Scripts/python.exe
+
+# 3. Placeholder assets, seed + approve the fictional listing (queues a job), render it
+$PY -m studio_render test-assets --out D:/LEIA-studio-tools/demo/assets
+$PY studio_demo.py --assets D:/LEIA-studio-tools/demo/assets \
+  --recorded-from D:/LEIA-studio-tools/test-run/recorded-TEST-english --recorded-root D:/LEIA-studio-tools/demo/voice
+$PY studio_worker.py --once
+
+# 4. Serve the API and Studio on an allowed local origin, then open http://127.0.0.1:8000/studio/
+$PY -m uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+Sign in with the demo admin from `studio_demo.py`. Use `STUDIO_VOICE=silent`
+(and omit the recorded flags) if no test recordings exist. Port 8000 is used
+because `auth.ALLOWED_ORIGINS` already allows `http://127.0.0.1:8000`.
+
+## Tests
+
+```bash
+"$BIN/psql.exe" -h 127.0.0.1 -p 55433 -U postgres -c "CREATE DATABASE leia_studio_worker_test;"
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55433/leia_studio_worker_test \
+  $PY -m pytest tests/test_studio_worker.py -q
+```
+
+Covers concurrent claims, expired-lease completion before reaping, stale
+completion after reclaim, crash after upload, cleanup, bounded and permanent
+retries, withdrawn listings, permissions, preview/download links, repeat and
+concurrent approval, replacement, reject/regenerate budgets, eligibility
+re-checks and metrics, plus one real FFmpeg render when `LEIA_FFMPEG_DIR` and
+`LEIA_STUDIO_FONTS` are set.
+
+## Before staging (each step needs approval)
+
+1. Merge order: Web's `015_property_enquiries.sql` before `016_marketing_renders.sql`
+   (the runner applies by filename and tracks names; out-of-order application is
+   harmless for these two additive migrations, but keep the order).
+2. Run all database test suites on disposable databases, including
+   `test_marketing_jobs.py` with `boto3` installed.
+3. Apply `016` to staging with `migrate_crm.py --owner postgres`.
+4. Create a `leia_studio_worker` database role limited to the Studio tables
+   plus read access to listings, media and users' verified phone, and an R2
+   token limited to the Studio bucket.
+5. Deploy the API (new routes) and confirm with the cookie fingerprint check.
+6. Run one local worker against staging with `--allow-remote-database
+   --allow-remote-storage`, the official logo and approved narration, for one job.

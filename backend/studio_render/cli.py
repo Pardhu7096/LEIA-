@@ -20,12 +20,11 @@ from datetime import datetime
 from pathlib import Path
 
 from . import placeholders, qc
-from .compose import MAX_SECONDS, ComposeError, compose, plan_timeline
-from .script import Script, ScriptError, build_script, speech_text, validate
+from .compose import ComposeError
+from .pipeline import fit, post_copy, render_reel  # noqa: F401 (fit/post_copy re-exported)
+from .script import ScriptError, build_script, speech_text
 from .tools import ToolError
 from .voice import VoiceError, estimate_cost, make_provider
-
-DROP_ORDER = ("convince_trust", "convince_highlights")
 
 
 def load_snapshot(path: Path) -> dict:
@@ -34,23 +33,12 @@ def load_snapshot(path: Path) -> dict:
     return data.get("property_snapshot", data)
 
 
-def fit(script: Script, durations: dict, snapshot: dict) -> Script:
-    """Drop optional convince lines (never the CTA) until the reel fits 35 s."""
-    for line_id in DROP_ORDER:
-        _, _, total = plan_timeline(script, durations)
-        if total <= MAX_SECONDS:
-            break
-        if any(line.id == line_id for line in script.lines):
-            script = script.without(line_id)
-    validate(script, snapshot)
-    return script
-
-
-def post_copy(script: Script) -> str:
-    """Draft caption for Metricool, made only from the script's verified lines."""
-    te = "\n".join(line.te for line in script.lines)
-    en = "\n".join(line.en for line in script.lines)
-    return f"{te}\n\n{en}\n"
+def check_output_dir(out: Path) -> None:
+    """Refuse to write renders inside the repository except under /studio-renders/."""
+    repo = Path(__file__).resolve().parents[2]
+    target = Path(out).resolve()
+    if (repo == target or repo in target.parents) and (repo / "studio-renders") not in [target, *target.parents]:
+        raise ComposeError(f"Write renders outside the repository or under {repo / 'studio-renders'}")
 
 
 def cmd_script(args) -> int:
@@ -82,42 +70,21 @@ def cmd_render(args) -> int:
         print(f"Logo not found: {logo}", file=sys.stderr)
         return 2
 
+    check_output_dir(Path(args.out))
     script = build_script(snapshot)
     provider = make_provider(args.voice, recorded_dir=Path(args.recorded_dir) if args.recorded_dir else None,
                              allow_paid=args.allow_paid)
-    if hasattr(provider, "check"):
-        provider.check(script.lines)
     if provider.paid:
         chars, rupees = estimate_cost(script.lines)
         print(f"Paid voice: {chars} characters ≈ ₹{rupees}")
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = Path(args.out) / f"{(snapshot.get('property_id') or 'property')[:8]}-v{script.property_version}-{stamp}"
-    work = run_dir / "work"
-    (work / "voice").mkdir(parents=True, exist_ok=True)
-
-    wavs, durations = {}, {}
-    for line in script.lines:
-        target = work / "voice" / f"{line.id}.wav"
-        durations[line.id] = provider.synthesize(line, target)
-        wavs[line.id] = target
-    script = fit(script, durations, snapshot)
-
-    output = run_dir / "reel.mp4"
-    manifest = compose(script, snapshot, wavs=wavs, durations=durations, media_dir=media_dir, logo=logo,
-                       fonts_dir=Path(args.fonts_dir), work=work, output=output, test_banner=test_assets)
-    script_dict = script.to_dict()
-    (run_dir / "script.json").write_text(json.dumps(script_dict, indent=2, ensure_ascii=False), encoding="utf-8")
-    (run_dir / "post-caption.txt").write_text(post_copy(script), encoding="utf-8")
-
-    report = qc.run_qc(output, script=script_dict, captions=work / "captions.ass", placeholders=test_assets,
-                       silent_voice=provider.name == "silent")
-    report["voice"] = provider.name
-    report["timeline_seconds"] = manifest["total_seconds"]
-    qc.save(report, run_dir / "qc.json")
-    print(qc.format_report(report))
-    print(f"\nReel: {output}")
-    return 0 if report["passed"] else 1
+    result = render_reel(snapshot, media_dir=media_dir, logo=logo, fonts_dir=Path(args.fonts_dir),
+                         provider=provider, run_dir=run_dir, test_assets=test_assets)
+    print(qc.format_report(result.report))
+    print(f"\nReel: {result.output}")
+    return 0 if result.report["passed"] else 1
 
 
 def cmd_qc(args) -> int:
