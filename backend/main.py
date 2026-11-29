@@ -98,6 +98,7 @@ class SearchFilters(BaseModel):
     bedrooms: int | None = Field(default=None, ge=1, le=20)
     min_price: int | None = Field(default=None, ge=0)
     max_price: int | None = Field(default=None, ge=0)
+    max_price_exclusive: bool = False
     location: str | None = Field(default=None, max_length=100)
     property_type: Literal["flat", "independent_house", "plot"] | None = None
     facing: FacingDirection | None = None
@@ -328,7 +329,8 @@ ORDER_BY = {
 SEARCH_PREDICATES = {
     "bedrooms": "(%(bedrooms{s})s::integer IS NULL OR bedrooms = %(bedrooms{s})s)",
     "min_price": "(%(min_price{s})s::numeric IS NULL OR price >= %(min_price{s})s)",
-    "max_price": "(%(max_price{s})s::numeric IS NULL OR price <= %(max_price{s})s)",
+    "max_price": """(%(max_price{s})s::numeric IS NULL OR price < %(max_price{s})s
+        OR (NOT %(max_price_exclusive{s})s AND price = %(max_price{s})s))""",
     "location": """(%(location{s})s::text IS NULL
         OR lower(locality) = lower(%(location{s})s)
         OR lower(city) = lower(%(location{s})s)
@@ -369,6 +371,7 @@ _search_cursor: contextvars.ContextVar = contextvars.ContextVar("leia_search_cur
 def _search_conditions(filters: dict, suffix: str = "") -> tuple[str, dict]:
     location = filters["location"].strip() if filters.get("location") else None
     params = {f"{name}{suffix}": filters.get(name) for name in SEARCH_PREDICATES}
+    params[f"max_price_exclusive{suffix}"] = filters.get("max_price_exclusive", False)
     params[f"location{suffix}"] = location or None
     params[f"location_keys{suffix}"] = search_parser.location_keys(location) or []
     builder = filters.get("builder")
@@ -501,41 +504,19 @@ def generate_chat_reply(request: ChatRequest, extract=None) -> dict:
         # Preserve omitted preferences while allowing explicit nulls
         # to clear individual filters.
         filter_updates = requirements.model_dump(
-            exclude={"intent", "question", *DETERMINISTIC_ONLY_FILTERS},
+            exclude={"intent", "question", "max_price_exclusive", *DETERMINISTIC_ONLY_FILTERS},
             exclude_unset=True,
         )
 
-        # Preserve the existing one-sided budget update semantics.
-        if (
-            filter_updates.get("max_price") is not None
-            and "min_price" not in filter_updates
-        ):
-            filter_updates["min_price"] = None
+        if filter_updates.get("max_price") is not None:
+            parsed_updates = search_parser.parse(request.message).updates
+            if parsed_updates.get("max_price") == filter_updates["max_price"]:
+                filter_updates["max_price_exclusive"] = parsed_updates.get("max_price_exclusive", False)
 
-        if (
-            filter_updates.get("min_price") is not None
-            and "max_price" not in filter_updates
-        ):
-            filter_updates["max_price"] = None
-
-        updated_filters = SearchFilters.model_validate({
-            **previous_filters,
-            **filter_updates,
-        })
-
-        if (
-            updated_filters.min_price is not None
-            and updated_filters.max_price is not None
-            and updated_filters.min_price > updated_filters.max_price
-        ):
-            return {
-                "reply": (
-                    "Your minimum budget exceeds your maximum. "
-                    "What price range should I use?"
-                ),
-                "properties": [],
-                "filters": previous_filters,
-            }
+        updated_filters = merge_filters(previous_filters, filter_updates)
+        problem = range_problem(updated_filters)
+        if problem:
+            return {"reply": problem, "properties": [], "filters": previous_filters}
         matches = filter_properties(updated_filters)
 
         if not matches:
@@ -544,7 +525,7 @@ def generate_chat_reply(request: ChatRequest, extract=None) -> dict:
             count = len(matches)
             noun = "listing" if count == 1 else "listings"
             reply = (
-                f"I found {count} {noun} matching your updated search."
+                f"I found {count} {noun} for {search_parser.describe(updated_filters.model_dump())}."
             )
 
         return {
@@ -626,11 +607,15 @@ def merge_filters(previous: dict, updates: dict) -> SearchFilters:
         updates["min_price"] = None
     if updates.get("min_price") is not None and "max_price" not in updates:
         updates["max_price"] = None
+    if "max_price" in updates:
+        updates.setdefault("max_price_exclusive", False)
     return SearchFilters.model_validate({**previous, **updates})
 
 
 def range_problem(filters: SearchFilters) -> str | None:
-    if filters.min_price is not None and filters.max_price is not None and filters.min_price > filters.max_price:
+    if (filters.min_price is not None and filters.max_price is not None
+            and (filters.min_price > filters.max_price
+                 or (filters.max_price_exclusive and filters.min_price == filters.max_price))):
         return "Your minimum budget exceeds your maximum. What price range should I use?"
     if (filters.min_area_sqft is not None and filters.max_area_sqft is not None
             and filters.min_area_sqft > filters.max_area_sqft):
@@ -644,7 +629,7 @@ def suggest_alternatives(filters: SearchFilters) -> list[str]:
     options = []
     if current.get("max_price"):
         bigger = round(current["max_price"] * 1.15)
-        options.append(({"max_price": bigger}, f"raise the budget to {search_parser._fmt_money(bigger)}"))
+        options.append(({"max_price": bigger, "max_price_exclusive": False}, f"raise the budget to {search_parser._fmt_money(bigger)}"))
     relax = [
         (("facing",), "remove the facing preference"),
         (("location",), "search all localities"),
@@ -1256,7 +1241,28 @@ def _no_inline_ai(messages):
     raise ai_guard.AIUnavailable("not_prefetched")
 
 
-def listing_reply_without_holding_db(request: ChatRequest, message: str, user: dict) -> tuple[str, str]:
+def named_listing_matches(cursor, message: str) -> list[dict]:
+    # Normalize punctuation so a buyer can omit the apostrophe in a listing name.
+    normalized = re.sub(r"[’']", "", message.lower())
+    normalized = " ".join(re.findall(r"[a-z0-9ఀ-౿]+", normalized))
+    cursor.execute(
+        """
+        SELECT id FROM public.properties
+        CROSS JOIN LATERAL (
+            SELECT trim(regexp_replace(lower(replace(replace(title, chr(39), ''), '’', '')),
+                '[^a-z0-9ఀ-౿]+', ' ', 'g')) AS name
+        ) AS normalized_title
+        WHERE status = 'approved' AND availability = 'available'
+            AND length(name) > 0 AND strpos(%s, ' ' || name || ' ') > 0
+        ORDER BY length(name) DESC, id
+        LIMIT 2;
+        """,
+        (f" {normalized} ",),
+    )
+    return cursor.fetchall()
+
+
+def listing_reply_without_holding_db(request: ChatRequest, message: str, user: dict, *, match_name: bool = False) -> tuple[str, str] | None:
     pending: list = []
     token = _deferred_walk.set(pending)
     try:
@@ -1264,7 +1270,15 @@ def listing_reply_without_holding_db(request: ChatRequest, message: str, user: d
             connection.autocommit = True
             with connection.cursor() as cursor:
                 _conversation_filters(cursor, request.conversation_id, user["id"], lock=False)
-                if request.property_id is not None:
+                if match_name:
+                    matches = named_listing_matches(cursor, message)
+                    if not matches:
+                        return None
+                    if len(matches) > 1:
+                        reply = "Which listing did you mean? Open the property and tap Ask LEIA."
+                        return reply, reply
+                    reply, saved_reply = selected_listing_reply(cursor, matches[0]["id"], message, user)
+                elif request.property_id is not None:
                     reply, saved_reply = selected_listing_reply(cursor, request.property_id, message, user)
                 else:
                     reply, saved_reply = temple_walk_reply(cursor, request.conversation_id, message, user)
@@ -1316,7 +1330,16 @@ def chat(
         event.set(route="listing")
         listing_replies = listing_reply_without_holding_db(request, message, user)
     elif route in {"legacy_ai", "hybrid"}:
-        prefetched = prefetch_ai(route, request.conversation_id, message, user)
+        if INFO_QUESTION.search(message) and search_parser.parse(message).kind != "blocked" and any(
+            re.search(pattern, message, re.I) for _, pattern, _ in PROPERTY_FACTS
+        ):
+            listing_replies = listing_reply_without_holding_db(request, message, user, match_name=True)
+        if listing_replies is None:
+            prefetched = prefetch_ai(route, request.conversation_id, message, user)
+        else:
+            route = "listing"
+            event.set(route="listing")
+            response.headers["Cache-Control"] = "no-store"
 
     # Phase B: one short transaction. Locking serializes concurrent sends to the same conversation.
     found = False

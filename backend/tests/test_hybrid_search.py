@@ -241,3 +241,45 @@ def test_conversation_changed_during_groq_falls_back_without_using_stale_ai(hybr
     with hybrid.database() as connection:
         day = connection.execute("SELECT * FROM ai_usage_periods WHERE period LIKE 'day:%'").fetchone()
     assert day["requests"] == 1 and day["reserved_micro_inr"] == 0  # the real call is still accounted
+
+
+def test_budget_boundary_and_same_chat_update(hybrid):
+    strict = hybrid.chat("3 BHK in Chintalaagraharam below 68 lakhs")
+    assert hybrid.ids["small"] in listing_ids(strict)
+    assert hybrid.ids["mid"] not in listing_ids(strict)
+    assert "below ₹68 lakh" in strict["reply"]
+
+    inclusive = hybrid.chat("up to 68 lakhs")
+    assert hybrid.ids["mid"] in listing_ids(inclusive)
+    assert inclusive["filters"]["bedrooms"] == 3
+    assert inclusive["filters"]["max_price_exclusive"] is False
+
+
+def test_named_listing_question_keeps_saved_search(hybrid):
+    with hybrid.database() as connection:
+        connection.execute(
+            "UPDATE properties SET title = %s WHERE id = %s",
+            ("QA Buyer Listing", hybrid.ids["mid"]),
+        )
+    search = hybrid.chat("3 BHK below 60 lakhs")
+
+    answer = hybrid.chat("QA Buyer Listing ready to move aa?")
+    assert "Construction status: Not listed" in answer["reply"]
+    assert answer["filters"] == search["filters"]
+    assert not hybrid.ai.calls
+
+
+def test_any_bhk_clears_bedrooms_and_preserves_budget(hybrid):
+    with hybrid.database() as connection:
+        connection.execute("UPDATE properties SET bedrooms = 2 WHERE id = %s", (hybrid.ids["small"],))
+
+    initial = hybrid.chat("3 BHK in Chintalaagraharam below 80 lakhs")
+    assert hybrid.ids["small"] not in listing_ids(initial)
+
+    broader = hybrid.chat("Any BHK is fine, but keep my budget below 80 lakhs.")
+    assert hybrid.ids["small"] in listing_ids(broader)
+    assert hybrid.ids["big"] not in listing_ids(broader)
+    assert broader["filters"]["bedrooms"] is None
+    assert broader["filters"]["location"] == initial["filters"]["location"]
+    assert broader["filters"]["max_price"] == 8000000
+    assert not hybrid.ai.calls
