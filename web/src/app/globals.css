@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #faf9f3;
+  --color-surface: #fffefa;
+  --color-ink: #17382b;
+  --color-muted: #4c675a;
+  --color-line: #d5e2d8;
+  --color-brand: #075b42;
+  --color-brand-hover: #064631;
+  --color-mint: #e6f1e8;
+  --font-sans: system-ui, "Segoe UI", sans-serif;
+}
+
+@layer base {
+  body {
+    @apply bg-paper font-sans text-ink antialiased;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-4 outline-brand;
+  }
+}
+
+@layer components {
+  .page-width {
+    @apply mx-auto w-full max-w-6xl px-6 sm:px-10;
+  }
+
+  .primary-action {
+    @apply inline-flex min-h-11 items-center justify-center rounded-full bg-brand px-6 py-3 text-sm font-semibold text-white hover:bg-brand-hover;
+  }
+
+  .state-panel {
+    @apply rounded-2xl border border-line bg-surface p-6 sm:p-8;
+  }
+}
