@@ -10,6 +10,7 @@ import {
 } from "../lib/propertyApi";
 import { styles as s } from "../styles/property.styles";
 import PropertyDraftForm from "./PropertyDraftForm";
+import PropertyEnquiries from "./PropertyEnquiries";
 import PropertyMedia from "./PropertyMedia";
 
 type Props = {
@@ -30,6 +31,7 @@ export default function PropertyWorkspace({
   const [editor, setEditor] = useState<{ id: string | null } | null>(null);
   const [mediaDraft, setMediaDraft] = useState<PropertySummary | null>(null);
   const [mediaBusy, setMediaBusy] = useState(false);
+  const [enquiryProperty, setEnquiryProperty] = useState<string | null>(null);
   const [success, setSuccess] = useState("");
   const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
@@ -232,6 +234,18 @@ export default function PropertyWorkspace({
                 }}
               >
                 <Text style={s.secondaryText}>Edit draft</Text>
+              </Pressable>
+            ) : null}
+            {enquiryProperty === property.id ? (
+              <PropertyEnquiries propertyId={property.id} authFetch={authFetch} onClose={() => setEnquiryProperty(null)} />
+            ) : property.status === "approved" || property.status === "archived" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Consultation enquiries for ${property.title}`}
+                style={s.secondary}
+                onPress={() => setEnquiryProperty(property.id)}
+              >
+                <Text style={s.secondaryText}>Consultation enquiries</Text>
               </Pressable>
             ) : null}
             {mediaDraft?.id === property.id ? (

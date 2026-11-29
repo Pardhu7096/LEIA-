@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import Image from "next/image";
 import Link from "next/link";
+import { ConsultationForm } from "@/components/consultation-form";
 import { PropertyShare } from "@/components/property-share";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
 import { formatNumber, formatPrice } from "@/lib/property-display";
@@ -88,11 +90,15 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
               ))}
             </dl>
           )}
-          {/* The consultation action will sit below the property facts. */}
+          <a href="#consultation" className="primary-action mt-5 w-full">
+            Book a Consultation <span aria-hidden="true">↓</span>
+          </a>
         </aside>
 
         <div className="grid min-w-0 gap-6 lg:col-start-1 lg:row-start-1">
           <PropertyGallery property={property} />
+
+          <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />
 
           <section aria-labelledby="amenities-heading" className="state-panel">
             <h2 id="amenities-heading" className="font-display text-3xl tracking-tight">Amenities</h2>

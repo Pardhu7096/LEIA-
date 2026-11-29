@@ -36,6 +36,7 @@ from property_models import FacingDirection
 from rate_limits import limit_chat, limit_maps
 from studio_inputs import router as studio_inputs_router
 from nearby_places import Category, router as nearby_router, shortest_nearby_walk
+from property_enquiries import router as enquiries_router
 from property_media import router as media_router
 from public_properties import router as public_property_router
 
@@ -77,6 +78,7 @@ app.include_router(builders_router)
 app.include_router(media_router)
 app.include_router(nearby_router)
 app.include_router(public_property_router)
+app.include_router(enquiries_router)
 app.include_router(marketing_router)
 app.include_router(studio_inputs_router)
 

@@ -54,7 +54,11 @@ export function parsePublicProperty(value: unknown, origin: URL): PublicProperty
   return { id, title, location, price, bedrooms, area_sqft, property_type, imageUrl, facing: direction };
 }
 
-export async function requestPublicProperties(path: string, query?: URLSearchParams) {
+export async function requestPublicProperties(
+  path: string,
+  query?: URLSearchParams,
+  init?: Pick<RequestInit, "method" | "headers" | "body">,
+) {
   const origin = new URL(process.env.LEIA_API_ORIGIN ?? "");
   const localHttp =
     origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
@@ -73,6 +77,7 @@ export async function requestPublicProperties(path: string, query?: URLSearchPar
   url.pathname = path;
   if (query) url.search = query.toString();
   const response = await fetch(url, {
+    ...init,
     cache: "no-store",
     redirect: "error",
     signal: AbortSignal.timeout(LISTINGS_TIMEOUT_MS),

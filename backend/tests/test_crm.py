@@ -2088,3 +2088,135 @@ def test_public_property_detail_uses_anonymous_allowlist_and_publication_rules(d
         fallback = http.get(f"/properties/{published}").json()
         assert fallback["image"] == f"/property-media/{legacy_cover}"
         assert fallback["gallery"] == []
+
+
+def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypatch, caplog):
+    import auth
+    import main
+    import property_enquiries
+
+    monkeypatch.setattr(auth, "get_connection", database)
+    monkeypatch.setattr(property_enquiries, "get_connection", database)
+    owner, other, admin, customer = [
+        staff(database, role) for role in ("agent", "agent", "admin", "customer")
+    ]
+    listing, draft, sold, unknown = [uuid4() for _ in range(4)]
+    with database() as connection:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO public.properties (id, created_by, title, property_type, status, availability)
+                   VALUES (%s, %s, 'Synthetic enquiry test property', 'flat', %s, %s)""",
+                [(listing, owner["id"], "approved", "available"),
+                 (draft, owner["id"], "draft", "available"),
+                 (sold, owner["id"], "approved", "sold")],
+            )
+
+    payload = {
+        "request_id": str(uuid4()), "customer_name": "Synthetic Browser Contact",
+        "phone": "+1 (202) 555-0147", "email": "contact@example.com",
+        "preferred_contact_time": "Synthetic contact window",
+        "message": "Synthetic enquiry message", "consent": True,
+    }
+
+    def headers(user):
+        return {"Authorization": f"Bearer {create_access_token(user['id'])['access_token']}"}
+
+    with TestClient(main.app) as http:
+        path = f"/properties/{listing}/enquiries"
+        created = http.post(path, json=payload)
+        assert created.status_code == 204, created.text
+        assert created.content == b""
+        assert created.headers["Cache-Control"] == "no-store"
+
+        retry = http.post(path, json={**payload, "phone": "+12025550147"})
+        duplicate = http.post(path, json={**payload, "request_id": str(uuid4())})
+        assert retry.status_code == duplicate.status_code == 204
+        assert retry.content == duplicate.content == b""
+        conflict = http.post(path, json={**payload, "message": "A changed request"})
+        assert conflict.status_code == 409
+
+        invalid = http.post(path, json={**payload, "phone": "private-invalid-marker", "consent": False})
+        assert invalid.status_code == 422
+        assert invalid.json() == {"detail": {"fields": ["consent", "phone"]}}
+        assert "private-invalid-marker" not in invalid.text
+        bad_email = http.post(path, json={**payload, "email": "private-email-marker"})
+        assert bad_email.status_code == 422
+        assert bad_email.json() == {"detail": {"fields": ["email"]}}
+        assert "private-email-marker" not in bad_email.text
+        assert http.post(path, json={**payload, "website": "filled trap"}).status_code == 422
+        assert http.post(path, json={**payload, "message": "x" * 8200}).status_code == 413
+        assert http.post(path, data={"phone": payload["phone"]}).status_code == 415
+
+        for unavailable in (draft, sold, unknown):
+            response = http.post(f"/properties/{unavailable}/enquiries",
+                                 json={**payload, "request_id": str(uuid4()), "phone": "+12025550148"})
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Property not found."}
+
+        staff_path = f"/staff/properties/{listing}/enquiries"
+        assert http.get(staff_path).status_code == 401
+        assert http.get(staff_path, headers=headers(customer)).status_code == 403
+        assert http.get(staff_path, headers=headers(other)).status_code == 404
+        for user in (owner, admin):
+            response = http.get(staff_path, headers=headers(user))
+            assert response.status_code == 200, response.text
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json()["next_offset"] is None
+            entries = response.json()["enquiries"]
+            assert len(entries) == 1
+            assert entries[0]["customer_name"] == payload["customer_name"]
+            assert entries[0]["phone"] == "+12025550147"
+            assert entries[0]["email"] == payload["email"]
+            assert entries[0]["preferred_contact_time"] == payload["preferred_contact_time"]
+            assert entries[0]["message"] == payload["message"]
+            assert entries[0]["consented_at"]
+        empty = http.get(f"/staff/properties/{draft}/enquiries", headers=headers(owner))
+        assert empty.json() == {"enquiries": [], "next_offset": None}
+        assert http.get(path).status_code == 405
+
+        for _ in range(6):
+            response = http.post(path, json={**payload, "request_id": str(uuid4()), "phone": "+12025550149"})
+            assert response.status_code == 204
+        limited = http.post(path, json={**payload, "request_id": str(uuid4()), "phone": "+12025550149"})
+        assert limited.status_code == 429
+        assert int(limited.headers["Retry-After"]) > 0
+
+    with database() as connection:
+        rows = connection.execute(
+            "SELECT phone, consented_at FROM public.property_enquiries WHERE property_id = %s ORDER BY phone",
+            (listing,),
+        ).fetchall()
+    assert [row["phone"] for row in rows] == ["+12025550147", "+12025550149"]
+    assert all(row["consented_at"] for row in rows)
+    for value in (payload["customer_name"], payload["email"], payload["message"], payload["phone"]):
+        assert value not in caplog.text
+
+
+def test_concurrent_consultation_retries_only_create_one_record(database, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import main
+    import property_enquiries
+
+    monkeypatch.setattr(property_enquiries, "get_connection", database)
+    owner = staff(database, "agent")
+    listing = uuid4()
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO public.properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Synthetic concurrent test property', 'flat', 'approved', 'available')""",
+            (listing, owner["id"]),
+        )
+    with TestClient(main.app) as http, ThreadPoolExecutor(max_workers=4) as pool:
+        def submit(_):
+            return http.post(f"/properties/{listing}/enquiries", json={
+                "request_id": str(uuid4()), "customer_name": "Synthetic Concurrent Contact",
+                "phone": "+12025550150", "consent": True,
+            }).status_code
+        assert list(pool.map(submit, range(4))) == [204] * 4
+
+    with database() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) AS total FROM public.property_enquiries WHERE property_id = %s",
+            (listing,),
+        ).fetchone()["total"] == 1
