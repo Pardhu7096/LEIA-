@@ -21,9 +21,9 @@ const categories = [
 export default function HomePage() {
   return (
     <div className="page-width pb-6 pt-6 sm:pt-10">
-      <section className="grid overflow-hidden rounded-[1.85rem] border border-line bg-[#edf0e5] lg:grid-cols-[1.14fr_1fr]">
-        <div className="px-6 pb-8 pt-9 sm:px-12 sm:pb-12 sm:pt-14 lg:py-17 xl:px-15">
-          <h1 className="max-w-[13ch] font-display text-[clamp(2.65rem,6vw,5.15rem)] leading-[0.99] tracking-[-0.055em]">
+      <section className="grid grid-cols-1 overflow-hidden rounded-[1.85rem] border border-line bg-[#edf0e5] lg:grid-cols-[1.14fr_1fr]">
+        <div className="min-w-0 px-6 pb-8 pt-9 sm:px-12 sm:pb-12 sm:pt-14 lg:py-17 xl:px-15">
+          <h1 className="max-w-[13ch] font-display text-[clamp(2.05rem,10.5vw,2.65rem)] sm:text-[clamp(2.65rem,6vw,5.15rem)] leading-[0.99] tracking-[-0.055em]">
             Find your place in <span className="text-brand">Visakhapatnam.</span>
           </h1>
           <p className="mt-5 max-w-md text-base leading-relaxed text-muted sm:text-lg">

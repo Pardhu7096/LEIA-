@@ -1,6 +1,10 @@
 """Public consultation intake and property-scoped staff access."""
 
+import hashlib
+import hmac
+import os
 import re
+import time
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -86,12 +90,28 @@ def check_quota(bucket: str, identity: str, count: int, seconds: int):
         raise fail(error.status_code, error.detail, **(error.headers or {})) from None
 
 
-def limit_intake(request: Request):
-    source = request.client.host if request.client else "unknown"
-    check_quota("enquiry-source", source, 60, 60)
+RELAY_PATTERN = re.compile(r"v1\.([0-9]{10})\.([0-9a-f]{64})\.([0-9a-f]{64})")
 
 
-async def read_consultation(request: Request) -> ConsultationRequest:
+def relay_source(request: Request, property_id: UUID, body: bytearray) -> str:
+    secret = os.getenv("LEIA_ENQUIRY_RELAY_SECRET", "").encode()
+    if len(secret) < 32:
+        raise fail(503, "Enquiries are temporarily unavailable.")
+
+    token = request.headers.get("x-leia-enquiry-relay", "")
+    match = RELAY_PATTERN.fullmatch(token)
+    if match is not None:
+        timestamp, source, signature = match.groups()
+        if abs(int(time.time()) - int(timestamp)) <= 120:
+            digest = hashlib.sha256(body).hexdigest()
+            signed = f"v1.{timestamp}.{source}.{property_id}.{digest}"
+            expected = hmac.new(secret, signed.encode(), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(signature, expected):
+                return source
+    raise fail(401, "Enquiry relay verification failed.")
+
+
+async def read_enquiry_body(request: Request) -> bytearray:
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise fail(415, "Send a JSON enquiry.")
     body = bytearray()
@@ -99,6 +119,10 @@ async def read_consultation(request: Request) -> ConsultationRequest:
         if len(body) + len(chunk) > MAX_BODY_BYTES:
             raise fail(413, "The enquiry is too large.")
         body.extend(chunk)
+    return body
+
+
+def validate_consultation(body: bytearray) -> ConsultationRequest:
     try:
         return ConsultationRequest.model_validate_json(body)
     except ValidationError as error:
@@ -165,13 +189,15 @@ def persist_enquiry(property_id: UUID, enquiry: ConsultationRequest):
 @router.post(
     "/properties/{property_id:uuid}/enquiries",
     status_code=204,
-    dependencies=[Depends(limit_intake)],
-    openapi_extra={"requestBody": {"required": True, "content": {
+    openapi_extra={"parameters": [{"name": "X-LEIA-Enquiry-Relay", "in": "header", "required": True, "schema": {"type": "string"}}], "requestBody": {"required": True, "content": {
         "application/json": {"schema": ConsultationRequest.model_json_schema()},
     }}},
 )
 async def submit_enquiry(property_id: UUID, request: Request):
-    enquiry = await read_consultation(request)
+    body = await read_enquiry_body(request)
+    source = relay_source(request, property_id, body)
+    await run_in_threadpool(check_quota, "enquiry-source", source, 60, 60)
+    enquiry = validate_consultation(body)
     await run_in_threadpool(check_quota, "enquiry-phone", enquiry.phone, 6, 900)
     await run_in_threadpool(persist_enquiry, property_id, enquiry)
     return Response(status_code=204, headers=NO_STORE)

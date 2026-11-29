@@ -1,5 +1,6 @@
 "use server";
 
+import { signEnquiry } from "./enquiry-relay";
 import { requestPublicProperties } from "./properties";
 
 export type ConsultationState = {
@@ -34,10 +35,13 @@ export async function submitConsultation(
   };
 
   try {
-    const { response } = await requestPublicProperties(`/properties/${propertyId}/enquiries`, undefined, {
+    const id = propertyId.toLowerCase();
+    const payload = JSON.stringify(body);
+    const relay = await signEnquiry(id, payload);
+    const { response } = await requestPublicProperties(`/properties/${id}/enquiries`, undefined, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", "X-LEIA-Enquiry-Relay": relay },
+      body: payload,
     });
 
     if (response.status === 204) return { status: "success" };
@@ -57,7 +61,12 @@ export async function submitConsultation(
       return { status: "retry", message: "Refresh the listing before sending a different request." };
     }
     if (response.status === 429) {
-      return { status: "retry", message: "Too many requests. Wait a few minutes and try again." };
+      const seconds = Number(response.headers.get("Retry-After"));
+      const minutes = Math.max(1, Math.ceil(seconds / 60));
+      const wait = seconds > 0 && Number.isFinite(seconds)
+        ? `Wait about ${minutes} ${minutes === 1 ? "minute" : "minutes"} before trying again.`
+        : "Wait before trying again.";
+      return { status: "retry", message: `Too many requests. ${wait}` };
     }
   } catch {
     // Return a generic error and keep the request ID stable for a retry.

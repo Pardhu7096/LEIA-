@@ -49,7 +49,7 @@ export function ConsultationForm({ propertyId, propertyTitle, requestId }: {
   }
 
   return (
-    <section id="consultation" aria-labelledby="consultation-heading" className="state-panel scroll-mt-5">
+    <section id="consultation" tabIndex={-1} aria-labelledby="consultation-heading" className="state-panel scroll-mt-5">
       <h2 id="consultation-heading" className="font-display text-3xl tracking-tight">Request a consultation</h2>
       <p className="mt-2 text-sm text-muted">For <span className="font-semibold text-ink">{propertyTitle}</span></p>
       {state.status === "success" ? (
@@ -63,7 +63,7 @@ export function ConsultationForm({ propertyId, propertyTitle, requestId }: {
             <p role="alert" className="mt-4 rounded-xl bg-red-50 p-4 text-sm text-red-900">{state.message}</p>
           )}
           {state.status !== "unavailable" && (
-            <form action={action} className="mt-5">
+            <form action={action} aria-busy={pending} className="mt-5">
               <fieldset disabled={pending} className="grid min-w-0 gap-4 sm:grid-cols-2">
                 <input type="hidden" name="request_id" value={requestId} />
                 <div aria-hidden="true" className="absolute left-[-10000px] top-auto h-px w-px overflow-hidden">
@@ -98,7 +98,7 @@ export function ConsultationForm({ propertyId, propertyTitle, requestId }: {
                   {fieldError("message")}
                 </label>
                 <div className="sm:col-span-2">
-                  <label className="flex items-start gap-2.5 text-sm text-muted">
+                  <label className="flex min-h-11 cursor-pointer items-start gap-2.5 py-2 text-sm text-muted">
                     <input name="consent" value="yes" type="checkbox" required checked={consent}
                       onChange={(event) => setConsent(event.target.checked)}
                       aria-invalid={error("consent") ? true : undefined}

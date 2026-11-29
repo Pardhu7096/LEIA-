@@ -2090,7 +2090,28 @@ def test_public_property_detail_uses_anonymous_allowlist_and_publication_rules(d
         assert fallback["gallery"] == []
 
 
-def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypatch, caplog):
+@pytest.fixture
+def sign_enquiry(monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    secret = uuid4().hex + uuid4().hex
+    monkeypatch.setenv("LEIA_ENQUIRY_RELAY_SECRET", secret)
+
+    def sign(property_id, payload, *, source="a" * 64, timestamp=None):
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        prefix = f"v1.{int(time.time()) if timestamp is None else timestamp}.{source}"
+        signed = f"{prefix}.{property_id}.{digest}".encode()
+        signature = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+        return {"content": body, "headers": {"Content-Type": "application/json", "X-LEIA-Enquiry-Relay": f"{prefix}.{signature}"}}
+
+    return sign
+
+
+def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypatch, caplog, sign_enquiry):
     import auth
     import main
     import property_enquiries
@@ -2123,33 +2144,33 @@ def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypa
 
     with TestClient(main.app) as http:
         path = f"/properties/{listing}/enquiries"
-        created = http.post(path, json=payload)
+        created = http.post(path, **sign_enquiry(listing, payload))
         assert created.status_code == 204, created.text
         assert created.content == b""
         assert created.headers["Cache-Control"] == "no-store"
 
-        retry = http.post(path, json={**payload, "phone": "+12025550147"})
-        duplicate = http.post(path, json={**payload, "request_id": str(uuid4())})
+        retry = http.post(path, **sign_enquiry(listing, {**payload, "phone": "+12025550147"}))
+        duplicate = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4())}))
         assert retry.status_code == duplicate.status_code == 204
         assert retry.content == duplicate.content == b""
-        conflict = http.post(path, json={**payload, "message": "A changed request"})
+        conflict = http.post(path, **sign_enquiry(listing, {**payload, "message": "A changed request"}))
         assert conflict.status_code == 409
 
-        invalid = http.post(path, json={**payload, "phone": "private-invalid-marker", "consent": False})
+        invalid = http.post(path, **sign_enquiry(listing, {**payload, "phone": "private-invalid-marker", "consent": False}))
         assert invalid.status_code == 422
         assert invalid.json() == {"detail": {"fields": ["consent", "phone"]}}
         assert "private-invalid-marker" not in invalid.text
-        bad_email = http.post(path, json={**payload, "email": "private-email-marker"})
+        bad_email = http.post(path, **sign_enquiry(listing, {**payload, "email": "private-email-marker"}))
         assert bad_email.status_code == 422
         assert bad_email.json() == {"detail": {"fields": ["email"]}}
         assert "private-email-marker" not in bad_email.text
-        assert http.post(path, json={**payload, "website": "filled trap"}).status_code == 422
-        assert http.post(path, json={**payload, "message": "x" * 8200}).status_code == 413
+        assert http.post(path, **sign_enquiry(listing, {**payload, "website": "filled trap"})).status_code == 422
+        assert http.post(path, **sign_enquiry(listing, {**payload, "message": "x" * 8200})).status_code == 413
         assert http.post(path, data={"phone": payload["phone"]}).status_code == 415
 
         for unavailable in (draft, sold, unknown):
             response = http.post(f"/properties/{unavailable}/enquiries",
-                                 json={**payload, "request_id": str(uuid4()), "phone": "+12025550148"})
+                                 **sign_enquiry(unavailable, {**payload, "request_id": str(uuid4()), "phone": "+12025550148"}))
             assert response.status_code == 404
             assert response.json() == {"detail": "Property not found."}
 
@@ -2175,9 +2196,9 @@ def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypa
         assert http.get(path).status_code == 405
 
         for _ in range(6):
-            response = http.post(path, json={**payload, "request_id": str(uuid4()), "phone": "+12025550149"})
+            response = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4()), "phone": "+12025550149"}))
             assert response.status_code == 204
-        limited = http.post(path, json={**payload, "request_id": str(uuid4()), "phone": "+12025550149"})
+        limited = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4()), "phone": "+12025550149"}))
         assert limited.status_code == 429
         assert int(limited.headers["Retry-After"]) > 0
 
@@ -2192,7 +2213,7 @@ def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypa
         assert value not in caplog.text
 
 
-def test_concurrent_consultation_retries_only_create_one_record(database, monkeypatch):
+def test_concurrent_consultation_retries_only_create_one_record(database, monkeypatch, sign_enquiry):
     from concurrent.futures import ThreadPoolExecutor
 
     import main
@@ -2209,10 +2230,10 @@ def test_concurrent_consultation_retries_only_create_one_record(database, monkey
         )
     with TestClient(main.app) as http, ThreadPoolExecutor(max_workers=4) as pool:
         def submit(_):
-            return http.post(f"/properties/{listing}/enquiries", json={
+            return http.post(f"/properties/{listing}/enquiries", **sign_enquiry(listing, {
                 "request_id": str(uuid4()), "customer_name": "Synthetic Concurrent Contact",
                 "phone": "+12025550150", "consent": True,
-            }).status_code
+            })).status_code
         assert list(pool.map(submit, range(4))) == [204] * 4
 
     with database() as connection:
@@ -2220,3 +2241,56 @@ def test_concurrent_consultation_retries_only_create_one_record(database, monkey
             "SELECT COUNT(*) AS total FROM public.property_enquiries WHERE property_id = %s",
             (listing,),
         ).fetchone()["total"] == 1
+
+
+def test_enquiry_relay_isolates_sources_and_rejects_unsigned_or_tampered_requests(
+    database, monkeypatch, sign_enquiry,
+):
+    import time
+
+    import main
+    import property_enquiries
+
+    monkeypatch.setattr(property_enquiries, "get_connection", database)
+    existing = property_enquiries.check_quota
+
+    def small_source_quota(bucket, identity, count, seconds):
+        existing(bucket, identity, 2 if bucket == "enquiry-source" else count, seconds)
+
+    monkeypatch.setattr(property_enquiries, "check_quota", small_source_quota)
+    owner = staff(database, "agent")
+    listing = uuid4()
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO public.properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Synthetic source-limit property', 'flat', 'approved', 'available')""",
+            (listing, owner["id"]),
+        )
+
+    def payload(i):
+        return {"request_id": str(uuid4()), "customer_name": "Synthetic Quota Contact",
+                "phone": f"+120255501{60 + i}", "consent": True}
+
+    first, second = "b" * 64, "c" * 64
+    with TestClient(main.app) as http:
+        path = f"/properties/{listing}/enquiries"
+        assert http.post(path, json=payload(0), headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 401
+        bad_time = sign_enquiry(listing, payload(0), source=first, timestamp=int(time.time()) - 121)
+        assert http.post(path, **bad_time).status_code == 401
+        assert http.post(path, **sign_enquiry(uuid4(), payload(0), source=first)).status_code == 401
+        tampered = sign_enquiry(listing, payload(0), source=first)
+        tampered["content"] += b" "
+        assert http.post(path, **tampered).status_code == 401
+        forged = sign_enquiry(listing, payload(0), source=first)
+        token = forged["headers"]["X-LEIA-Enquiry-Relay"]
+        forged["headers"]["X-LEIA-Enquiry-Relay"] = token.replace(first, second, 1)
+        assert http.post(path, **forged).status_code == 401
+
+        for i in range(2):
+            assert http.post(path, **sign_enquiry(listing, payload(i), source=first)).status_code == 204
+        limited = http.post(path, **sign_enquiry(listing, payload(2), source=first))
+        assert limited.status_code == 429
+        assert int(limited.headers["Retry-After"]) > 0
+        assert http.post(path, **sign_enquiry(listing, payload(3), source=second)).status_code == 204
+        monkeypatch.delenv("LEIA_ENQUIRY_RELAY_SECRET")
+        assert http.post(path, **sign_enquiry(listing, payload(4), source=second)).status_code == 503
