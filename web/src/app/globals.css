@@ -1,15 +1,16 @@
 @import "tailwindcss";
 
 @theme {
-  --color-paper: #faf9f3;
-  --color-surface: #fffefa;
-  --color-ink: #17382b;
-  --color-muted: #4c675a;
-  --color-line: #d5e2d8;
-  --color-brand: #075b42;
-  --color-brand-hover: #064631;
-  --color-mint: #e6f1e8;
+  --color-paper: #f8f6ef;
+  --color-surface: #fffdf7;
+  --color-ink: #142d25;
+  --color-muted: #4d6257;
+  --color-line: #d9e1d6;
+  --color-brand: #0a523d;
+  --color-brand-hover: #063b2c;
+  --color-mint: #e7eee2;
   --font-sans: system-ui, "Segoe UI", sans-serif;
+  --font-display: Georgia, "Times New Roman", serif;
 }
 
 @layer base {
@@ -24,14 +25,80 @@
 
 @layer components {
   .page-width {
-    @apply mx-auto w-full max-w-6xl px-6 sm:px-10;
+    @apply mx-auto w-full max-w-[82rem] px-5 sm:px-8 lg:px-12;
   }
 
   .primary-action {
-    @apply inline-flex min-h-11 items-center justify-center rounded-full bg-brand px-6 py-3 text-sm font-semibold text-white hover:bg-brand-hover;
+    @apply inline-flex min-h-11 cursor-pointer items-center justify-center gap-2.5 rounded-full bg-brand px-5 py-3 text-sm font-semibold whitespace-nowrap text-white transition-colors hover:bg-brand-hover;
+  }
+
+  .secondary-action {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-line px-5 py-3 text-sm font-semibold text-brand transition-colors hover:bg-mint;
+  }
+
+  .form-control {
+    @apply min-h-11 min-w-0 w-full rounded-xl border border-line bg-surface px-3 text-base font-normal text-ink placeholder:text-muted sm:text-sm;
   }
 
   .state-panel {
     @apply rounded-2xl border border-line bg-surface p-6 sm:p-8;
   }
+}
+
+/* Decorative architectural lines. No listing photography is used in the hero. */
+.hero-art {
+  position: relative;
+  isolation: isolate;
+  min-height: 14rem;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 68% 12%, #386c53 0%, transparent 61%),
+    linear-gradient(145deg, #174b39, #062d23 74%);
+}
+
+.hero-art::before {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background-image:
+    linear-gradient(#dce6cd19 1px, transparent 1px),
+    linear-gradient(90deg, #dce6cd19 1px, transparent 1px);
+  background-size: 2.5rem 2.5rem;
+  mask-image: linear-gradient(to top right, transparent 14%, #000 88%);
+}
+
+.hero-arch {
+  position: absolute;
+  inset: 12% 12% -30% 16%;
+  border-radius: 50% 50% 0 0 / 39% 39% 0 0;
+  border: 1px solid #d9e8ce6e;
+  background: linear-gradient(120deg, #bfce9d1a, #071f1980 70%);
+  box-shadow: inset 1.5rem 0 #d9e8ce0c, inset -1.5rem 0 #d9e8ce0c;
+}
+
+.hero-arch::before,
+.hero-arch::after {
+  position: absolute;
+  border: 1px solid #d9e8ce5e;
+  border-radius: inherit;
+  content: "";
+}
+
+.hero-arch::before {
+  inset: 7% 10% 0;
+  background: linear-gradient(130deg, #dbe5b72b, transparent 65%);
+}
+
+.hero-arch::after {
+  inset: 15% 21% 0;
+  background:
+    repeating-linear-gradient(90deg, transparent 0 19.5%, #d9e8ce35 20%),
+    linear-gradient(154deg, #c6d6aa5c, #214c36 60%, #082e24);
+  border-bottom: 0;
+}
+
+.cover-blank {
+  background:
+    repeating-linear-gradient(130deg, transparent 0 1.75rem, #adc1a84a 1.75rem calc(1.75rem + 1px)),
+    radial-gradient(ellipse at 46% 40%, #f4f5e9, #dce7d8);
 }

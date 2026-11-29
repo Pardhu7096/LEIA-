@@ -1,5 +1,7 @@
 import "server-only";
 
+import { facingDirections, propertyQuery, type PropertyFilters, propertyTypes } from "./property-filters";
+
 export type PublicProperty = {
   id: string;
   title: string;
@@ -8,7 +10,8 @@ export type PublicProperty = {
   bedrooms: number | null;
   area_sqft: number | null;
   imageUrl: string | null;
-  property_type: "flat" | "independent_house" | "plot";
+  property_type: keyof typeof propertyTypes;
+  facing: keyof typeof facingDirections | null;
 };
 
 type PropertyResult =
@@ -29,7 +32,7 @@ const LISTINGS_TIMEOUT_MS = 75_000;
 function parsePublicProperty(value: unknown, origin: URL): PublicProperty {
   if (!isRecord(value)) throw new Error("Invalid property record");
 
-  const { id, title, location, price, bedrooms, area_sqft, property_type, image } = value;
+  const { id, title, location, price, bedrooms, area_sqft, property_type, image, facing } = value;
   if (
     typeof id !== "string" ||
     typeof title !== "string" ||
@@ -45,10 +48,13 @@ function parsePublicProperty(value: unknown, origin: URL): PublicProperty {
   const imageUrl = typeof image === "string" && COVER_PATH.test(image)
     ? new URL(image, origin).href
     : null;
-  return { id, title, location, price, bedrooms, area_sqft, property_type, imageUrl };
+  const direction = typeof facing === "string" && Object.hasOwn(facingDirections, facing)
+    ? facing as keyof typeof facingDirections
+    : null;
+  return { id, title, location, price, bedrooms, area_sqft, property_type, imageUrl, facing: direction };
 }
 
-export async function getPublicProperties(): Promise<PropertyResult> {
+export async function getPublicProperties(filters: PropertyFilters): Promise<PropertyResult> {
   try {
     const origin = new URL(process.env.LEIA_API_ORIGIN ?? "");
     const localHttp =
@@ -64,7 +70,9 @@ export async function getPublicProperties(): Promise<PropertyResult> {
       return { status: "unavailable" };
     }
 
-    const response = await fetch(new URL("/properties", origin), {
+    const url = new URL("/properties", origin);
+    url.search = propertyQuery(filters).toString();
+    const response = await fetch(url, {
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(LISTINGS_TIMEOUT_MS),

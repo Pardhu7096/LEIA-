@@ -1,95 +1,45 @@
 import type { Metadata } from "next";
-import Image from "next/image";
-import { getPublicProperties, type PublicProperty } from "@/lib/properties";
+import { Suspense } from "react";
+import { PropertyFilterForm } from "@/components/property-filters";
+import { PropertyResults, ResultsLoading } from "@/components/property-results";
+import { propertyQuery, readPropertyFilters } from "@/lib/property-filters";
 
-export const metadata: Metadata = { title: "Properties" };
-export const dynamic = "force-dynamic";
+const description = "Browse available houses, flats and plots with LEIA. Filter by locality, price, bedrooms, property type, and more.";
 
-const currency = new Intl.NumberFormat("en-IN", {
-  style: "currency",
-  currency: "INR",
-  minimumFractionDigits: 0,
-  maximumFractionDigits: 2,
-});
+export async function generateMetadata({ searchParams }: PageProps<"/properties">): Promise<Metadata> {
+  const params = await searchParams;
 
-const number = new Intl.NumberFormat("en-IN");
-const propertyTypes: Record<PublicProperty["property_type"], string> = {
-  flat: "Flat",
-  independent_house: "Independent house",
-  plot: "Plot",
-};
-
-function PropertyCard({ property, eagerCover }: { property: PublicProperty; eagerCover: boolean }) {
-  return (
-    <article className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface">
-      {property.imageUrl ? (
-        <Image
-          src={property.imageUrl}
-          alt={`Cover photo of ${property.title}`}
-          width={640}
-          height={360}
-          unoptimized
-          loading={eagerCover ? "eager" : "lazy"}
-          className="aspect-video w-full object-cover"
-        />
-      ) : (
-        <p className="grid aspect-video place-items-center bg-mint text-sm text-muted">
-          No cover photo available
-        </p>
-      )}
-      <div className="flex flex-1 flex-col p-6">
-        <p className="text-sm font-semibold text-brand">{propertyTypes[property.property_type]}</p>
-        <h2 className="mt-2 text-xl font-semibold">{property.title}</h2>
-        {property.location && <p className="mt-1 text-sm text-muted">{property.location}</p>}
-        {property.price !== null && (
-          <p className="mt-5 text-xl font-semibold">{currency.format(property.price)}</p>
-        )}
-        <dl className="mt-auto flex flex-wrap gap-x-5 gap-y-2 pt-4 text-sm text-muted empty:hidden">
-          {property.bedrooms !== null && property.property_type !== "plot" && (
-            <div className="flex gap-1">
-              <dt>Bedrooms</dt>
-              <dd className="font-semibold text-ink">{number.format(property.bedrooms)}</dd>
-            </div>
-          )}
-          {property.area_sqft !== null && (
-            <div className="flex gap-1">
-              <dt>Area</dt>
-              <dd className="font-semibold text-ink">{number.format(property.area_sqft)} sq ft</dd>
-            </div>
-          )}
-        </dl>
-      </div>
-    </article>
-  );
+  return {
+    title: "Browse properties in Visakhapatnam",
+    description,
+    openGraph: { title: "Browse properties in Visakhapatnam | LEIA", description, type: "website" },
+    robots: Object.keys(params).length ? { index: false, follow: true } : undefined,
+  };
 }
 
-export default async function PropertiesPage() {
-  const result = await getPublicProperties();
+export default async function PropertiesPage({ searchParams }: PageProps<"/properties">) {
+  const { filters, issue } = readPropertyFilters(await searchParams);
+  const query = propertyQuery(filters).toString();
 
   return (
-    <section className="page-width py-10 sm:py-16" aria-labelledby="properties-heading">
-      <h1 id="properties-heading" className="mb-8 text-4xl font-semibold tracking-tight sm:text-5xl">
-        Available properties
-      </h1>
-
-      {result.status === "unavailable" ? (
-        <div className="state-panel">
-          <p role="status" className="text-muted">Listings are temporarily unavailable.</p>
-          <form action="/properties" method="get" className="mt-4">
-            <button className="primary-action" type="submit">Try again</button>
-          </form>
-        </div>
-      ) : result.properties.length === 0 ? (
-        <p role="status" className="state-panel text-muted">There are no available properties right now.</p>
-      ) : (
-        <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {result.properties.map((property, index) => (
-            <li key={property.id}>
-              <PropertyCard property={property} eagerCover={index === 0} />
-            </li>
-          ))}
-        </ul>
-      )}
+    <section className="page-width py-8 sm:py-12" aria-labelledby="properties-heading">
+      <div className="mb-7 rounded-3xl border border-line bg-mint px-6 py-8 sm:mb-9 sm:px-10 sm:py-10">
+        <h1 id="properties-heading" className="font-display text-4xl tracking-[-0.045em] sm:text-6xl">Available properties</h1>
+        <p className="mt-3 max-w-xl text-sm leading-relaxed text-muted sm:text-base">Search by locality, budget, or property type to find a place that fits.</p>
+      </div>
+      <div className="grid gap-6 lg:grid-cols-[minmax(17.5rem,20rem)_minmax(0,1fr)] lg:gap-8">
+        <PropertyFilterForm key={query} filters={filters} />
+        <section className="min-w-0" aria-labelledby="results-heading">
+          <h2 id="results-heading" className="mb-2 font-display text-3xl tracking-tight">Search results</h2>
+          {issue ? (
+            <p className="state-panel mt-4 text-sm text-muted" role="alert">{issue}</p>
+          ) : (
+            <Suspense key={query} fallback={<ResultsLoading />}>
+              <PropertyResults filters={filters} />
+            </Suspense>
+          )}
+        </section>
+      </div>
     </section>
   );
 }
