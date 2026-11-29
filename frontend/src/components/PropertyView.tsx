@@ -9,6 +9,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import { API_URL } from "../context/AuthContext";
 import ContactLEIA from "./ContactLEIA";
@@ -72,7 +73,8 @@ export default function PropertyView({ property, messages, loading, error, onAsk
 
   return (
     <Modal visible animationType="slide" onRequestClose={onClose}>
-      <View style={tourStyles.screen}>
+      <SafeAreaProvider>
+      <SafeAreaView style={tourStyles.screen}>
         <View style={tourStyles.header}>
           <View style={tourStyles.propertySummary}>
             <Text accessibilityRole="header" style={tourStyles.title}>{property.title}</Text>
@@ -184,7 +186,8 @@ export default function PropertyView({ property, messages, loading, error, onAsk
             </View>
           </KeyboardAvoidingView>
         ) : null}
-      </View>
+      </SafeAreaView>
+      </SafeAreaProvider>
     </Modal>
   );
 }

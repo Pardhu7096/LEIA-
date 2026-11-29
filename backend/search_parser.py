@@ -175,9 +175,10 @@ NUMBER_WORDS = {
 TELUGU_DIGITS = str.maketrans("౦౧౨౩౪౫౬౭౮౯", "0123456789")
 
 AMOUNT = r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>crores?|crs?|cr\.?|కోట్లు|కోట్ల|కోటి|lakhs?|lacs?|lac|lks?|l\b|లక్షలు|లక్షల|లక్ష)?"
-MAX_WORDS = (r"under|below|less than|upto|up to|within|maximum|max|not more than|budget(?: is| of)?|"
+STRICT_MAX_WORDS = r"under|below|less than|కంటే తక్కువ|తక్కువ"
+MAX_WORDS = (rf"{STRICT_MAX_WORDS}|upto|up to|within|maximum|max|not more than|budget(?: is| of)?|"
              r"increase (?:my )?budget to|raise (?:my )?budget to|reduce (?:my )?budget to|lower (?:my )?budget to|"
-             r"budget to|lopu|lopala|varaku|లోపు|లోపల|వరకు|కంటే తక్కువ|తక్కువ")
+             r"budget to|lopu|lopala|varaku|లోపు|లోపల|వరకు")
 MIN_WORDS = r"above|over|more than|at least|atleast|minimum|min|starting from|paina|పైన|కంటే ఎక్కువ|ఎక్కువ"
 AREA_UNIT = r"(?:sq\.?\s*ft\.?|sqft|sft|square\s*feet|sq\s*feet|చదరపు అడుగులు|చ\.అ)"
 
@@ -290,7 +291,7 @@ def parse(message: str) -> ParseResult:
     clears = {
         "facing": r"\b(?:any|no) (?:facing|direction)(?: preference)?(?: is fine| is ok)?\b",
         "location": r"\b(?:any (?:location|locality|area)|anywhere)\b",
-        "bedrooms": r"\bany (?:bhk|bedrooms?|number of bedrooms)\b",
+        "bedrooms": r"\bany (?:bhk|bedrooms?|number of bedrooms)(?: is (?:fine|ok|okay))?\b",
         "property_type": r"\bany (?:property )?type\b",
         "price": r"\b(?:no budget(?: limit)?|any budget|any price)\b",
     }
@@ -301,6 +302,9 @@ def parse(message: str) -> ParseResult:
                 updates["max_price"] = None
             else:
                 updates[key] = None
+
+    if "bedrooms" in updates:
+        t.take(r"\b(?:but\s+)?keep (?:my |the )?(?=budget\b)")
 
     # Migration 014 project facts (deterministic only; Groq never sets these).
     # Order matters: possession dates and construction status first, so "under construction" is
@@ -430,6 +434,10 @@ def parse(message: str) -> ParseResult:
                 updates.setdefault("max_price", None)
             else:
                 updates["max_price"] = value
+                if re.fullmatch(STRICT_MAX_WORDS, q, re.I):
+                    updates["max_price_exclusive"] = True
+                else:
+                    updates.pop("max_price_exclusive", None)
                 updates.setdefault("min_price", None)
                 if not q:
                     result.notes.append(f"I treated {_fmt_money(value)} as your maximum budget.")
@@ -603,7 +611,9 @@ def describe(filters: dict) -> str:
     if filters.get("location"):
         parts.append(f"in {filters['location']}")
     lo, hi = filters.get("min_price"), filters.get("max_price")
-    if lo and hi:
+    if hi and filters.get("max_price_exclusive"):
+        parts.append(f"from {_fmt_money(lo)} to below {_fmt_money(hi)}" if lo else f"below {_fmt_money(hi)}")
+    elif lo and hi:
         parts.append(f"{_fmt_money(lo)}–{_fmt_money(hi)}")
     elif hi:
         parts.append(f"up to {_fmt_money(hi)}")
