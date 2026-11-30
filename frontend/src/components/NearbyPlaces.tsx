@@ -19,30 +19,16 @@ type Place = {
   name: string;
   address: string | null;
   directions_url: string;
-  attributions: { provider?: string; providerUri?: string }[];
+  attributions: { provider?: string }[];
 };
 type Result = { status: "ready" | "missing_pin"; places: Place[] };
-
-const embedKey = process.env.EXPO_PUBLIC_GOOGLE_MAPS_EMBED_KEY?.trim();
-
-function directionsEmbedUrl(place: Place) {
-  if (Platform.OS !== "web" || !embedKey) return null;
-  const origin = new URLSearchParams(place.directions_url.split("?")[1]).get("origin");
-  if (!origin) return null;
-  const params = new URLSearchParams({
-    key: embedKey,
-    origin,
-    destination: `place_id:${place.id}`,
-  });
-  return `https://www.google.com/maps/embed/v1/directions?${params}`;
-}
 
 export default function NearbyPlaces({ propertyId }: { propertyId: string }) {
   const { authFetch } = useAuth();
   const [category, setCategory] = useState<Category | null>(null);
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState("");
-  const [openDirectionsId, setOpenDirectionsId] = useState<string | null>(null);
+  const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
 
   useEffect(() => () => request.current?.abort(), []);
@@ -53,7 +39,7 @@ export default function NearbyPlaces({ propertyId }: { propertyId: string }) {
     request.current = controller;
     setCategory(next);
     setResult(null);
-    setOpenDirectionsId(null);
+    setSelectedPlaceId(null);
     setError("");
     try {
       const response = await authFetch(
@@ -73,9 +59,8 @@ export default function NearbyPlaces({ propertyId }: { propertyId: string }) {
     }
   }
 
-  function openLink(url: string) {
-    if (!url.startsWith("https://")) return;
-    void Linking.openURL(url).catch(() => setError("Could not open the link."));
+  function openDirections(url: string) {
+    void Linking.openURL(url).catch(() => setError("Could not open directions."));
   }
 
   return (
@@ -102,55 +87,38 @@ export default function NearbyPlaces({ propertyId }: { propertyId: string }) {
         <Text style={{ color: "#5E5E5E", fontSize: 14 }}>Google Maps</Text>
       )}
       {result?.places.map((place) => {
-        const embedUrl = directionsEmbedUrl(place);
-        const expanded = openDirectionsId === place.id;
+        const expanded = selectedPlaceId === place.id;
+        const directionsUrl = place.directions_url.startsWith("https://") ? place.directions_url : null;
         return (
-          <View key={place.id} style={{ gap: 4, paddingVertical: 8 }}>
-            <Text style={styles.title}>{place.name}</Text>
-            {place.address && <Text style={styles.details}>{place.address}</Text>}
-            {place.attributions.map(({ provider, providerUri }, index) =>
-              provider && (providerUri?.startsWith("https://") ? (
-                <Text key={index} accessibilityRole="link" style={styles.details} onPress={() => openLink(providerUri)}>
-                  {provider}
-                </Text>
-              ) : <Text key={index} style={styles.details}>{provider}</Text>)
-            )}
-            {embedUrl ? (
-              <>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`${expanded ? "Hide" : "Show"} directions to ${place.name}`}
-                  accessibilityState={{ expanded }}
-                  style={tourStyles.button}
-                  onPress={() => setOpenDirectionsId(expanded ? null : place.id)}>
-                  <Text style={tourStyles.buttonText}>
-                    {expanded ? "Hide directions" : "View directions here"}
-                  </Text>
-                </Pressable>
-                {expanded && (
-                  <iframe
-                    src={embedUrl}
-                    title={`Directions from this property to ${place.name}`}
-                    referrerPolicy="strict-origin-when-cross-origin"
-                    style={{ width: "100%", minWidth: 200, height: 360, border: 0 }}
-                  />
-                )}
-              </>
-            ) : Platform.OS === "web" ? (
-              <a
-                href={place.directions_url.startsWith("https://") ? place.directions_url : undefined}
-                target="_self"
-                aria-label={`Directions to ${place.name}`}
-                style={{ display: "block", textDecoration: "none" }}>
-                <View style={tourStyles.button}>
-                  <Text style={tourStyles.buttonText}>Directions in Google Maps</Text>
-                </View>
-              </a>
-            ) : (
-              <Pressable accessibilityRole="link" accessibilityLabel={`Directions to ${place.name}`}
-                style={tourStyles.button} onPress={() => openLink(place.directions_url)}>
-                <Text style={tourStyles.buttonText}>Directions in Google Maps</Text>
-              </Pressable>
+          <View key={place.id} style={{ gap: 8, paddingVertical: 4 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded }}
+              style={tourStyles.close}
+              onPress={() => setSelectedPlaceId(expanded ? null : place.id)}>
+              <Text style={tourStyles.closeText}>{place.name}</Text>
+            </Pressable>
+            {expanded && (
+              <View style={{ gap: 4, paddingHorizontal: 16, paddingBottom: 8 }}>
+                {place.address && <Text style={styles.details}>{place.address}</Text>}
+                {place.attributions.map(({ provider }, index) => provider && (
+                  <Text key={index} style={styles.details}>{provider}</Text>
+                ))}
+                {directionsUrl && (Platform.OS === "web" ? (
+                  <a href={directionsUrl} target="_blank" rel="noreferrer"
+                    aria-label={`Directions to ${place.name}`}
+                    style={{ display: "block", textDecoration: "none" }}>
+                    <View style={tourStyles.button}>
+                      <Text style={tourStyles.buttonText}>Directions in Google Maps</Text>
+                    </View>
+                  </a>
+                ) : (
+                  <Pressable accessibilityRole="link" accessibilityLabel={`Directions to ${place.name}`}
+                    style={tourStyles.button} onPress={() => openDirections(directionsUrl)}>
+                    <Text style={tourStyles.buttonText}>Directions in Google Maps</Text>
+                  </Pressable>
+                ))}
+              </View>
             )}
           </View>
         );
