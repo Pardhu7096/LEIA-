@@ -425,3 +425,139 @@ def test_enquiry_history_survives_reopen_when_web_migration_is_present(env):
     with env.connect() as connection:
         assert connection.execute("SELECT count(*) AS n FROM property_enquiries WHERE property_id = %s",
                                   (listing["id"],)).fetchone()["n"] == 1
+
+
+# ------------------------------------------------------------------ availability (migration 018)
+
+
+def set_availability(env, user, listing, availability, version=None, reason="Owner confirmed the sale"):
+    return env.http.post(f"/staff/properties/{listing['id']}/availability",
+                         json={"version": version or listing["version"], "availability": availability,
+                               "reason": reason}, headers=headers(user))
+
+
+def test_only_admins_change_availability(env):
+    owner, other, admin = make_user(env, "agent"), make_user(env, "agent"), make_user(env, "admin")
+    customer = make_user(env, "customer")
+    listing = published(env, owner, admin)
+    path = f"/staff/properties/{listing['id']}/availability"
+    body = {"version": listing["version"], "availability": "sold", "reason": "Owner sold it"}
+    assert env.http.post(path, json=body).status_code == 401
+    for user in (owner, other, customer):
+        assert env.http.post(path, json=body, headers=headers(user)).status_code == 403
+    for bad in ({**body, "availability": "reserved"}, {**body, "reason": "x"}, {**body, "status": "draft"}):
+        assert env.http.post(path, json=bad, headers=headers(admin)).status_code == 422
+    with env.connect() as connection:
+        assert connection.execute("SELECT availability, version FROM properties WHERE id = %s",
+                                  (listing["id"],)).fetchone() == {"availability": "available",
+                                                                    "version": listing["version"]}
+
+
+def test_mark_sold_hides_listing_and_relist_creates_one_fresh_job(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = published(env, owner, admin)
+    before = snapshot(env, listing["id"])
+    old_job = jobs(env, listing["id"])[0]
+
+    sold = set_availability(env, admin, listing, "sold", reason="  Owner   sold the house ")
+    assert sold.status_code == 200, sold.text
+    assert sold.json()["status"] == "approved" and sold.json()["availability"] == "sold"
+    assert sold.json()["version"] == listing["version"] + 1
+    after = snapshot(env, listing["id"])
+    assert after["media"] == before["media"] and after["walkthroughs"] == before["walkthroughs"]
+    assert after["private"] == before["private"]
+    assert public_views(env, listing) == {"search": False, "gallery": 404, "media": 404, "tour": 404,
+                                          "room_tours": [], "ai_name_match": False}
+    assert [job["status"] for job in jobs(env, listing["id"])] == ["cancelled"]
+    with env.connect() as connection:
+        event = connection.execute(
+            "SELECT * FROM property_lifecycle_events WHERE property_id = %s AND action = 'availability_changed'",
+            (listing["id"],)).fetchone()
+    assert (event["from_availability"], event["to_availability"]) == ("available", "sold")
+    assert (event["from_status"], event["to_status"]) == ("approved", "approved")
+    assert event["actor_id"] == admin["id"] and event["reason"] == "Owner sold the house"
+
+    relisted = set_availability(env, admin, sold.json(), "available", reason="Sale fell through")
+    assert relisted.status_code == 200, relisted.text
+    assert public_views(env, listing)["search"] is True
+    all_jobs = jobs(env, listing["id"])
+    assert [job["status"] for job in all_jobs] == ["cancelled", "queued"]
+    assert all_jobs[0]["id"] == old_job["id"]
+    assert all_jobs[1]["property_version"] == relisted.json()["version"]
+    with env.connect() as connection:
+        assert marketing_jobs.reconcile(connection) == 0
+
+
+def test_withdrawn_draft_cannot_be_submitted_until_available(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = published(env, owner, admin)
+    draft = reopen(env, admin, listing).json()
+    withdrawn = set_availability(env, admin, draft, "withdrawn", reason="Owner paused the sale")
+    assert withdrawn.status_code == 200, withdrawn.text
+    path = f"/staff/properties/{listing['id']}"
+    blocked = env.http.post(f"{path}/submit", json={"version": withdrawn.json()["version"]}, headers=headers(owner))
+    assert blocked.status_code == 422 and "available status" in blocked.json()["detail"]
+    back = set_availability(env, admin, withdrawn.json(), "available", reason="Owner resumed the sale")
+    assert back.status_code == 200
+    assert jobs(env, listing["id"])[-1]["status"] == "cancelled"  # drafts never get a job from relisting
+    submitted = env.http.post(f"{path}/submit", json={"version": back.json()["version"]}, headers=headers(owner))
+    assert submitted.status_code == 200, submitted.text
+    assert set_availability(env, admin, submitted.json(), "sold").status_code == 409  # awaiting review
+
+
+def test_availability_repeats_and_stale_versions(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = published(env, owner, admin)
+    assert set_availability(env, admin, listing, "available").status_code == 409  # already available
+    assert set_availability(env, admin, listing, "sold", version=listing["version"] - 1).status_code == 409
+    first = set_availability(env, admin, listing, "sold")
+    again = set_availability(env, admin, listing, "sold")  # double tap
+    assert first.status_code == again.status_code == 200
+    assert again.json()["version"] == first.json()["version"]
+    assert set_availability(env, admin, listing, "withdrawn").status_code == 409  # stale after the change
+    with env.connect() as connection:
+        assert connection.execute(
+            "SELECT count(*) AS n FROM property_lifecycle_events WHERE property_id = %s "
+            "AND action = 'availability_changed'", (listing["id"],)).fetchone()["n"] == 1
+
+
+def test_concurrent_availability_changes_apply_once(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = published(env, owner, admin)
+    results, barrier = [], threading.Barrier(5)
+
+    def run(target):
+        barrier.wait()
+        try:
+            changed = crm.change_availability(listing["id"], listing["version"], target, "Race", admin)
+            results.append(changed["availability"])
+        except HTTPException as error:
+            results.append(error.status_code)
+
+    targets = ("sold", "sold", "sold", "withdrawn", "withdrawn")
+    threads = [threading.Thread(target=run, args=(target,)) for target in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    with env.connect() as connection:
+        row = connection.execute("SELECT availability, version FROM properties WHERE id = %s",
+                                 (listing["id"],)).fetchone()
+        events = connection.execute("SELECT count(*) AS n FROM property_lifecycle_events WHERE property_id = %s "
+                                    "AND action = 'availability_changed'", (listing["id"],)).fetchone()["n"]
+    assert row["version"] == listing["version"] + 1 and events == 1  # exactly one change won
+    loser = "withdrawn" if row["availability"] == "sold" else "sold"
+    assert loser not in results and 409 in results  # the other target was refused, never applied
+
+
+def test_relist_never_blocked_by_marketing(env, monkeypatch):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = published(env, owner, admin)
+    sold = set_availability(env, admin, listing, "sold").json()
+    monkeypatch.setenv("MARKETING_JOBS_ENABLED", "false")
+    relisted = set_availability(env, admin, sold, "available", reason="Back on the market")
+    assert relisted.status_code == 200 and relisted.json()["availability"] == "available"
+    assert [job["status"] for job in jobs(env, listing["id"])] == ["cancelled"]  # reconcile backfills later
+    monkeypatch.delenv("MARKETING_JOBS_ENABLED")
+    with env.connect() as connection:
+        assert marketing_jobs.reconcile(connection) >= 1
