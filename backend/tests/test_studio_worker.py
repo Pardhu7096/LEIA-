@@ -24,6 +24,7 @@ from PIL import Image
 from psycopg.rows import dict_row
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ.setdefault("JWT_SECRET", "isolated-test-secret-never-use-in-production-12345")
 
 import auth  # noqa: E402
 import crm  # noqa: E402

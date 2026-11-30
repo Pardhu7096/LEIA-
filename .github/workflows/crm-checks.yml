@@ -55,6 +55,11 @@ jobs:
       - run: python -m pytest backend/tests/test_marketing_jobs.py -q
         env:
           TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_marketing_test
+      # Render worker, review API and links (FFmpeg render test skips without LEIA_FFMPEG_DIR).
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_studio_worker_test;'
+      - run: python -m pytest backend/tests/test_studio_worker.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_studio_worker_test
       # Pilot search: parser, chat filters and the 100-question evaluation (mocked Groq, no database).
       - run: python -m pytest backend/tests/test_chat_filters.py backend/tests/test_facing.py backend/tests/test_search_eval.py -q
       # Hybrid /chat and the AI cost guard each need their own empty database.
