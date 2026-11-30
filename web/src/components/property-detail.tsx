@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import Image from "next/image";
 import Link from "next/link";
 import { ConsultationForm } from "@/components/consultation-form";
+import { PropertyPanorama } from "@/components/property-panorama";
 import { PropertyShare } from "@/components/property-share";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
 import { formatNumber, formatPrice } from "@/lib/property-display";
@@ -97,6 +98,7 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
 
         <div className="grid min-w-0 gap-6 lg:col-start-1 lg:row-start-1">
           <PropertyGallery property={property} />
+          <PropertyPanorama key={property.id} propertyId={property.id} />
 
           <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />
 

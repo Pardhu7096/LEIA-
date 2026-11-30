@@ -62,8 +62,9 @@ export function ConsultationForm({ propertyId, propertyTitle, requestId }: {
           {state.message && (
             <p role="alert" className="mt-4 rounded-xl bg-red-50 p-4 text-sm text-red-900">{state.message}</p>
           )}
+          {/* Keep the submitted values, including consent, when an action returns a retry. */}
           {state.status !== "unavailable" && (
-            <form action={action} aria-busy={pending} className="mt-5">
+            <form action={action} onReset={(event) => event.preventDefault()} aria-busy={pending} className="mt-5">
               <fieldset disabled={pending} className="grid min-w-0 gap-4 sm:grid-cols-2">
                 <input type="hidden" name="request_id" value={requestId} />
                 <div aria-hidden="true" className="absolute left-[-10000px] top-auto h-px w-px overflow-hidden">

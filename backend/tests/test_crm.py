@@ -2094,6 +2094,55 @@ def test_public_property_detail_uses_anonymous_allowlist_and_publication_rules(d
         assert fallback["gallery"] == []
 
 
+def test_public_room_tour_is_revoked_when_property_is_withdrawn(database, monkeypatch):
+    import main
+    import property_media
+    import public_properties
+
+    monkeypatch.setattr(property_media, "get_connection", database)
+    monkeypatch.setattr(public_properties, "get_connection", database)
+    agent = staff(database, "agent")
+    property_id, media_id = uuid4(), uuid4()
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Tour release test', 'flat', 'approved', 'available')""",
+            (property_id, agent["id"]),
+        )
+        connection.execute(
+            """INSERT INTO property_media (id, property_id, kind, room, content)
+               VALUES (%s, %s, 'panorama_room', 'Living room', %s)""",
+            (media_id, property_id, b"panorama"),
+        )
+
+    detail = f"/properties/{property_id}"
+    catalogue = f"{detail}/panoramas"
+    image = f"/property-media/{media_id}"
+    viewer = f"{image}/tour"
+    with TestClient(main.app) as http:
+        response = http.get(catalogue)
+        assert response.json() == [{"id": str(media_id), "room": "Living room", "tour": viewer}]
+        assert response.headers["Cache-Control"] == "no-store"
+        assert "pannellum.viewer" in http.get(viewer).text
+        assert http.get(viewer).headers["Cache-Control"] == "no-store"
+        assert http.get(image).content == b"panorama"
+        assert http.get(image).headers["Cache-Control"] == "no-store"
+
+        with database() as connection:
+            connection.execute(
+                "UPDATE properties SET availability = 'withdrawn' WHERE id = %s",
+                (property_id,),
+            )
+
+        response = http.get(catalogue)
+        assert response.status_code == 200
+        assert response.json() == []
+        assert response.headers["Cache-Control"] == "no-store"
+        for path in (detail, viewer, image):
+            response = http.get(path)
+            assert response.status_code == 404
+            assert response.headers["Cache-Control"] == "no-store"
+
 @pytest.fixture
 def sign_enquiry(monkeypatch):
     import hashlib
