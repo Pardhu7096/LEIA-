@@ -25,6 +25,7 @@ jobs:
       - run: npm run test:forms
       - run: npm run test:location
       - run: node --experimental-strip-types --test tests/staffSession.test.mjs
+      - run: npm run test:lifecycle
   crm-api:
     runs-on: ubuntu-latest
     services:
@@ -83,3 +84,8 @@ jobs:
       - run: python -m pytest backend/tests/test_builder_fields.py -q
         env:
           TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_builder_test
+      # Admin "Reopen for edits" lifecycle (migration 017).
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_reopen_test;'
+      - run: python -m pytest backend/tests/test_property_reopen.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_reopen_test

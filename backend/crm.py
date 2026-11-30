@@ -6,6 +6,7 @@ from auth import require_admin, require_staff
 from database import get_connection
 from fastapi import APIRouter, Depends, HTTPException, Response
 from marketing_jobs import enqueue_on_publish
+from marketing_jobs import transition as marketing_transition
 from property_models import (
     PROJECT_FACT_FIELDS,
     PropertyDetails,
@@ -387,6 +388,76 @@ def approve_property(
 ):
     response.headers["Cache-Control"] = "no-store"
     return transition_property(property_id, payload.version, user, publish=True)
+
+
+class ReopenListing(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=1, le=2147483647)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+# Marketing jobs that still describe the reopened version. A job a render worker
+# is processing cannot be cancelled here; the worker's commit re-check rejects it.
+STALE_MARKETING = ("queued", "awaiting_review", "approved")
+
+
+def reopen_property(property_id, version, reason, user):
+    """Approved -> draft for edits, in one transaction with its audit event.
+
+    Keeps the id, owner, builder, facts, private details, media, walkthrough,
+    panoramas and enquiries. Public endpoints only serve approved listings, so
+    the listing leaves customer search, AI answers, the app and the website
+    until it is approved again. A repeated request for the same version returns
+    the reopened draft instead of failing."""
+    reason = " ".join(reason.split())
+    if len(reason) < 3:
+        raise HTTPException(status_code=422, detail="Give a reason for reopening this listing.")
+    with get_connection() as connection, connection.cursor() as cursor:
+        row = cursor.execute(
+            "SELECT status, version FROM public.properties WHERE id = %s FOR UPDATE;", (property_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Property not found.")
+        if row["status"] == "draft":
+            replay = cursor.execute(
+                """SELECT to_version FROM public.property_lifecycle_events
+                   WHERE property_id = %s AND action = 'reopened' AND from_version = %s;""",
+                (property_id, version),
+            ).fetchone()
+            if replay is not None and replay["to_version"] == row["version"]:
+                return read_details(cursor, property_id, user)  # same request again, nothing changed since
+        if row["status"] != "approved":
+            raise HTTPException(status_code=409, detail="Only approved listings can be reopened for edits.")
+        if row["version"] != version:
+            raise HTTPException(status_code=409,
+                                detail="This listing changed. Refresh it and review the current version.")
+        new_version = cursor.execute(
+            """UPDATE public.properties SET status = 'draft', version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE id = %s RETURNING version;""", (property_id,),
+        ).fetchone()["version"]
+        cursor.execute(
+            """INSERT INTO public.property_lifecycle_events
+                   (id, property_id, action, from_status, to_status, from_version, to_version, actor_id, reason)
+               VALUES (%s, %s, 'reopened', 'approved', 'draft', %s, %s, %s, %s);""",
+            (uuid4(), property_id, version, new_version, user["id"], reason),
+        )
+        jobs = cursor.execute(
+            """SELECT id FROM public.marketing_jobs WHERE property_id = %s AND status = ANY(%s)
+               ORDER BY created_at, id;""", (property_id, list(STALE_MARKETING)),
+        ).fetchall()
+        for job in jobs:
+            marketing_transition(cursor, job["id"], "cancelled", actor_id=user["id"],
+                                 reason="Listing reopened for edits")
+        return read_details(cursor, property_id, user)
+
+
+@router.post("/{property_id}/reopen", response_model=PropertyDetails)
+def reopen_listing(
+    property_id: UUID, payload: ReopenListing, response: Response, user=Depends(require_admin),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return reopen_property(property_id, payload.version, payload.reason, user)
 
 
 class ReraVerification(BaseModel):
