@@ -1384,6 +1384,8 @@ def seed_saved_chat(ctx):
     assert {
         row["id"] for row in result["properties"]
     } == {ctx.records["northeast"]}
+    # "under 80 lakh" is a strict limit (bc3d777: under/below/less than).
+    assert result["filters"]["max_price_exclusive"] is True
 
     return result["filters"]
 
@@ -1399,7 +1401,9 @@ def test_saved_facing_conversation_multiturn(saved_chat_setup):
     )
 
     assert ai_input["current_filters"] == previous
-    expected = {**previous, "max_price": 10000000}
+    # "budget to 1 crore" sets an inclusive limit; the strictness of the old
+    # "under 80 lakh" must not carry over to the new amount.
+    expected = {**previous, "max_price": 10000000, "max_price_exclusive": False}
     assert result["filters"] == expected
     assert {
         row["id"] for row in result["properties"]
@@ -1454,7 +1458,7 @@ def test_saved_facing_conversation_no_matches(saved_chat_setup):
     assert result["properties"] == []
     assert result["reply"] == ctx.main.NO_MATCHES_REPLY
     assert result["filters"] == {
-        **previous, "max_price": 5000000
+        **previous, "max_price": 5000000, "max_price_exclusive": False  # "budget to" is inclusive
     }
 
 
