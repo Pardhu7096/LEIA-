@@ -9,7 +9,7 @@ on:
       - ".gitignore"
       - ".github/workflows/android-config.yml"
   push:
-    branches: [staging/render-leia, main]
+    branches: [staging/render-leia, main, 'release/rc-*']
     paths:
       - "agent-app/**"
       - "frontend/**"

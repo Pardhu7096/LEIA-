@@ -1,9 +1,9 @@
 name: CRM checks
 on:
   push:
-    paths: ['agent-app/**', 'backend/**', '.github/workflows/crm-checks.yml']
+    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', '.github/workflows/crm-checks.yml']
   pull_request:
-    paths: ['agent-app/**', 'backend/**', '.github/workflows/crm-checks.yml']
+    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', '.github/workflows/crm-checks.yml']
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,45 @@ jobs:
       - run: npm run test:location
       - run: node --experimental-strip-types --test tests/staffSession.test.mjs
       - run: npm run test:lifecycle
+  customer-app:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      EXPO_OFFLINE: '1'
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:session
+      - run: npm run test:facts
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
   crm-api:
     runs-on: ubuntu-latest
     services:
@@ -52,7 +91,7 @@ jobs:
       - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_marketing_test;'
       # Same pinned, checksum-verified ffprobe the Render build installs.
       - run: bash scripts/render/install-ffprobe.sh "$RUNNER_TEMP/studio-bin" && echo "$RUNNER_TEMP/studio-bin" >> "$GITHUB_PATH"
-      - run: python -m pytest backend/tests/test_studio_web.py -q
+      - run: python -m pytest backend/tests/test_studio_web.py backend/tests/test_studio_render.py -q
       - run: python -m pytest backend/tests/test_marketing_jobs.py -q
         env:
           TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_marketing_test
