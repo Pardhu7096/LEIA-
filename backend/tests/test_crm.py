@@ -2191,6 +2191,20 @@ def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypa
             assert entries[0]["preferred_contact_time"] == payload["preferred_contact_time"]
             assert entries[0]["message"] == payload["message"]
             assert entries[0]["consented_at"]
+        # A listing reopened for edits (back to draft, or submitted again) keeps its
+        # enquiry history for the owner and admins, and still hides it from others.
+        for status in ("draft", "submitted"):
+            with database() as connection:
+                connection.execute("UPDATE public.properties SET status = %s WHERE id = %s", (status, listing))
+            for user in (owner, admin):
+                reopened = http.get(staff_path, headers=headers(user))
+                assert reopened.status_code == 200, reopened.text
+                assert len(reopened.json()["enquiries"]) == 1
+            assert http.get(staff_path, headers=headers(other)).status_code == 404
+            hidden = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4()), "phone": f"+1202555016{len(status)}"}))
+            assert hidden.status_code == 404  # no new public enquiries while unpublished
+        with database() as connection:
+            connection.execute("UPDATE public.properties SET status = 'approved' WHERE id = %s", (listing,))
         empty = http.get(f"/staff/properties/{draft}/enquiries", headers=headers(owner))
         assert empty.json() == {"enquiries": [], "next_offset": None}
         assert http.get(path).status_code == 405

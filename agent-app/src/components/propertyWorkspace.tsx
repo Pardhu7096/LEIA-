@@ -238,7 +238,9 @@ export default function PropertyWorkspace({
             ) : null}
             {enquiryProperty === property.id ? (
               <PropertyEnquiries propertyId={property.id} authFetch={authFetch} onClose={() => setEnquiryProperty(null)} />
-            ) : property.status === "approved" || property.status === "archived" ? (
+            ) : (
+              // Every status: a listing reopened for edits (draft or submitted again)
+              // keeps the enquiries it received while it was public.
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Consultation enquiries for ${property.title}`}
@@ -247,7 +249,7 @@ export default function PropertyWorkspace({
               >
                 <Text style={s.secondaryText}>Consultation enquiries</Text>
               </Pressable>
-            ) : null}
+            )}
             {mediaDraft?.id === property.id ? (
               <>
                 <PropertyMedia
