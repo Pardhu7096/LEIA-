@@ -869,3 +869,27 @@ def test_cli_dry_run_and_targeted_once(database, http, storage, settings, fake_r
     with database() as connection:
         assert connection.execute("SELECT count(*) AS n FROM marketing_renders WHERE job_id = %s",
                                   (job["id"],)).fetchone()["n"] == 1
+
+
+def test_environment_label_never_mistakes_local_for_staging(monkeypatch):
+    cases = [
+        ("postgresql://postgres@127.0.0.1:55433/leia_studio_demo", "", "local-demo"),
+        ("postgresql://postgres@localhost/leia_marketing_test", "", "local"),
+        ("postgresql://postgres@127.0.0.1/leia_studio_demo", "staging", "local-demo"),  # local wins
+        ("postgresql://u@db.example.com/leia_staging", "staging", "staging"),
+        ("postgresql://u@db.example.com/leia_staging", "local-demo", "unlabelled"),  # cannot claim local
+        ("postgresql://u@db.example.com/leia_staging", "", "unlabelled"),
+    ]
+    for url, label, expected in cases:
+        monkeypatch.setenv("DATABASE_URL", url)
+        monkeypatch.setenv("STUDIO_ENVIRONMENT", label)
+        assert studio_review.studio_environment() == expected, (url, label)
+
+
+def test_environment_endpoint_is_public_and_reveals_no_host(database, http, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:secret@db.example.com/leia_staging")
+    monkeypatch.setenv("STUDIO_ENVIRONMENT", "staging")
+    response = http.get("/staff/marketing/studio/environment")
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert response.json()["environment"] == "staging"
+    assert "example.com" not in response.text and "secret" not in response.text

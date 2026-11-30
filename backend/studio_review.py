@@ -16,7 +16,9 @@ Approval is not publishing: posting stays manual.
 
 from __future__ import annotations
 
+import os
 from typing import Literal
+from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -35,6 +37,24 @@ router = APIRouter(prefix="/staff/marketing", tags=["Digital Studio"])
 files_router = APIRouter(tags=["Digital Studio"])
 NO_STORE = {"Cache-Control": "no-store"}
 AVAILABLE = ("pending_review", "approved")
+
+# Banner shown on /studio/ so a local demo is never mistaken for the shared server.
+# Local databases are always labelled local; STUDIO_ENVIRONMENT names a remote one.
+ENVIRONMENTS = {
+    "local-demo": "LOCAL DEMO: fictional data on this computer. Not staging.",
+    "local": "LOCAL: a database on this computer. Not staging.",
+    "staging": "STAGING: real listings. Internal review only; nothing is published.",
+    "production": "PRODUCTION",
+    "unlabelled": "Shared server: environment not labelled (set STUDIO_ENVIRONMENT).",
+}
+
+
+def studio_environment() -> str:
+    url = urlparse(os.getenv("DATABASE_URL", ""))
+    if url.hostname in ("localhost", "127.0.0.1", "::1"):
+        return "local-demo" if "demo" in (url.path or "") else "local"
+    explicit = os.getenv("STUDIO_ENVIRONMENT", "").strip().lower()
+    return explicit if explicit in ("staging", "production") else "unlabelled"
 
 
 class Approve(BaseModel):
@@ -102,6 +122,14 @@ def eligibility(cursor, render) -> str | None:
     snapshot = row["snapshot"] or {}
     return (phone_problem(cursor, row["property_id"], snapshot)
             or media_problem(cursor, row["property_id"], snapshot))
+
+
+@router.get("/studio/environment")
+def environment(response: Response):
+    """Public, label only: never the database host, name or any credential."""
+    response.headers.update(NO_STORE)
+    name = studio_environment()
+    return {"environment": name, "label": ENVIRONMENTS[name]}
 
 
 @router.get("/jobs/{job_id}/renders")

@@ -352,4 +352,20 @@ contact.addEventListener("submit", (event) => {
   });
 });
 
+async function showEnvironment() {
+  const banner = byId("environment");
+  try {
+    const { environment, label } = await request(`${marketing}/studio/environment`, { auth: false });
+    banner.textContent = label;
+    banner.dataset.environment = environment;
+    banner.hidden = false;
+    if (environment !== "production") document.title = `[${environment.toUpperCase()}] LEIA Digital Studio`;
+  } catch {
+    banner.textContent = "Environment unknown. Check which server this is before reviewing.";
+    banner.dataset.environment = "unlabelled";
+    banner.hidden = false;
+  }
+}
+
+void showEnvironment();
 showLogin();

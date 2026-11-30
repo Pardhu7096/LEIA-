@@ -223,18 +223,44 @@ concurrent approval, replacement, reject/regenerate budgets, eligibility
 re-checks and metrics, plus one real FFmpeg render when `LEIA_FFMPEG_DIR` and
 `LEIA_STUDIO_FONTS` are set.
 
-## Before staging (each step needs approval)
+## Studio environments
 
-1. Merge order: Web's `015_property_enquiries.sql` before `016_marketing_renders.sql`
-   (the runner applies by filename and tracks names; out-of-order application is
-   harmless for these two additive migrations, but keep the order).
-2. Run all database test suites on disposable databases, including
-   `test_marketing_jobs.py` with `boto3` installed.
-3. Apply `016` to staging with `migrate_crm.py --owner postgres`.
-4. Create a `leia_studio_worker` database role limited to the Studio tables
-   plus read access to listings, media and users' verified phone, and an R2
-   token limited to the Studio bucket.
-5. Deploy the API (new routes) and confirm with the cookie fingerprint check.
-6. Dry-run the chosen job against staging (`--dry-run --job-id … --allow-remote-database`),
-   then run exactly that job with `--once --job-id … --allow-remote-database
-   --allow-remote-storage`, the official logo and approved narration.
+`/studio/` shows a banner and prefixes the tab title from
+`GET /staff/marketing/studio/environment` (public; label only, never the host):
+
+| Server | Banner |
+|---|---|
+| Local database whose name contains `demo` (`studio_demo.py`) | striped amber **LOCAL DEMO: fictional data on this computer. Not staging.** |
+| Any other local database | **LOCAL: … Not staging.** |
+| Render with `STUDIO_ENVIRONMENT=staging` | green **STAGING: real listings.** |
+| Remote database without the variable | **Shared server: environment not labelled** |
+
+A local database is always labelled local, whatever `STUDIO_ENVIRONMENT` says.
+The local demo lives at `http://127.0.0.1:8000/studio/`; the real Studio is
+`https://leia-backend-staging.onrender.com/studio/`.
+
+## Staging release plan (each step needs approval)
+
+1. **Merge order.** PR `feature/leia-web-mvp` (migration 015) into `staging/render-leia`
+   first, then this branch (016). Both merge without conflicts; both add routers in
+   `backend/main.py` on separate lines.
+2. **Pre-deploy checks** on disposable databases: `test_crm`, `test_marketing_jobs`,
+   `test_studio_worker`, `test_ai_guard`, `test_db_pool`, `test_migration_014`, and
+   the full suite.
+3. **Backup**, then apply migrations: `pg_dump` of staging, then
+   `python migrate_crm.py --owner <owner>` against staging. It applies 015 and 016
+   in one transaction under the advisory lock.
+4. **Render settings:** add `STUDIO_ENVIRONMENT=staging`; keep `STUDIO_S3_BUCKET`,
+   `STUDIO_S3_ENDPOINT_URL` and the R2 key as they are.
+5. **Deploy** and confirm with the cookie fingerprint check; then
+   `GET /staff/marketing/studio/metrics` returns 401 (not 404) and `/studio/` shows
+   the green STAGING banner.
+6. **Worker access:** a `leia_studio_worker` database role (read listings, media,
+   walkthroughs and users' verified phone; read/write the Studio tables) and an R2
+   token limited to the Studio bucket, kept outside the repo.
+7. **Dry run, then one job:** `--dry-run --job-id … --allow-remote-database`, then
+   `--once --job-id … --allow-remote-database --allow-remote-storage` with the
+   official logo and approved narration.
+
+Rollback: [Rollback and recovery](#rollback-and-recovery). The code can be rolled
+back without touching the schema.

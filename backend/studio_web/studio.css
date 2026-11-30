@@ -51,3 +51,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
   .layout { grid-template-columns: minmax(0, 1fr); }
   .frame, .panel { padding-inline: 16px; }
 }
+.environment { padding: 10px 24px; font-weight: 600; text-align: center; color: #3d2a00; background: #ffd666; }
+.environment[data-environment="local-demo"], .environment[data-environment="local"] {
+  color: #fff; background: repeating-linear-gradient(135deg, #8a4b00 0 18px, #9c5800 18px 36px);
+}
+.environment[data-environment="staging"] { color: #0f2e26; background: #bfe6d3; }
+.environment[data-environment="production"] { color: #fff; background: #8b231f; }
