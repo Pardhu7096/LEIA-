@@ -28,7 +28,8 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test:forms": "node --experimental-strip-types --test tests/propertyFields.test.mjs",
-    "test:location": "node --experimental-strip-types --test tests/locationCore.test.mjs"
+    "test:location": "node --experimental-strip-types --test tests/locationCore.test.mjs",
+    "test:lifecycle": "node --experimental-strip-types --test tests/listingLifecycle.test.mjs"
   },
   "private": true
 }

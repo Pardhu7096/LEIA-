@@ -1,6 +1,8 @@
 import type { StaffFetch } from "../lib/staffSession";
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
+
+import { canReopen, REOPEN_REASON_MAX, REOPEN_WARNING, reopenRequest } from "../lib/listingLifecycle";
 
 import {
   errorMessage,
@@ -45,6 +47,8 @@ export default function PropertyWorkspace({
       rera_source?: string;
     }) | null
   >(null);
+  // Admin only: confirmation for moving an approved listing back to draft.
+  const [reopening, setReopening] = useState<{ id: string; reason: string } | null>(null);
 
   // Admin only: confirm the recorded RERA number against the registration documents (migration 014).
   async function verifyRera(verified: boolean) {
@@ -93,6 +97,33 @@ export default function PropertyWorkspace({
       }));
       setReview(null);
       setSuccess(action === "submit" ? "Submitted for admin review." : "Published to LEIA search.");
+      setRefresh((value) => value + 1);
+    } catch (error) {
+      setActionError({ id: property.id, message: errorMessage(error) });
+    } finally {
+      actionInFlight.current = false;
+      setActionBusy(false);
+      onBusyChange(false);
+    }
+  }
+
+  async function reopenListing(property: PropertySummary) {
+    if (!reopening || actionInFlight.current) return;
+    setActionError(null);
+    let request;
+    try {
+      request = reopenRequest(property, reopening.reason);
+    } catch (error) {
+      setActionError({ id: property.id, message: errorMessage(error) });
+      return;
+    }
+    actionInFlight.current = true;
+    setActionBusy(true);
+    onBusyChange(true);
+    try {
+      await readResponse(await authFetch(request.path, request.init));
+      setReopening(null);
+      setSuccess("Listing reopened as a draft. Customers will not see it until it is approved again.");
       setRefresh((value) => value + 1);
     } catch (error) {
       setActionError({ id: property.id, message: errorMessage(error) });
@@ -288,6 +319,59 @@ export default function PropertyWorkspace({
               >
                 <Text style={s.secondaryText}>Review listing</Text>
               </Pressable>
+            ) : null}
+            {canReopen(role, property) && reopening?.id !== property.id ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Reopen for edits: ${property.title}`}
+                disabled={Boolean(editor || review || mediaDraft || reopening) || actionBusy}
+                style={s.secondary}
+                onPress={() => {
+                  setSuccess("");
+                  setActionError(null);
+                  setReopening({ id: property.id, reason: "" });
+                }}
+              >
+                <Text style={s.secondaryText}>Reopen for edits</Text>
+              </Pressable>
+            ) : null}
+            {reopening?.id === property.id ? (
+              <View style={s.panel} accessibilityLabel="Confirm reopening this listing">
+                <Text style={s.propertyTitle}>Reopen “{property.title}” for edits?</Text>
+                <Text style={s.error}>{REOPEN_WARNING}</Text>
+                <Text style={s.label}>Reason (saved in the audit log)</Text>
+                <TextInput
+                  accessibilityLabel="Reason for reopening"
+                  style={[s.input, s.multiline]}
+                  multiline
+                  maxLength={REOPEN_REASON_MAX}
+                  editable={!actionBusy}
+                  placeholder="For example: add new photos and walkthrough"
+                  value={reopening.reason}
+                  onChangeText={(reason) => setReopening({ id: property.id, reason })}
+                />
+                <View style={s.actions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={s.secondary}
+                    disabled={actionBusy}
+                    onPress={() => {
+                      setReopening(null);
+                      setActionError(null);
+                    }}
+                  >
+                    <Text style={s.secondaryText}>Keep it published</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[s.button, actionBusy && s.disabled]}
+                    disabled={actionBusy}
+                    onPress={() => void reopenListing(property)}
+                  >
+                    <Text style={s.buttonText}>Reopen as draft</Text>
+                  </Pressable>
+                </View>
+              </View>
             ) : null}
             {actionError?.id === property.id ? (
               <Text style={s.error} accessibilityRole="alert">
