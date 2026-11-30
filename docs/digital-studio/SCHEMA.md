@@ -80,3 +80,17 @@ Code can be rolled back while leaving these tables in place. To remove them
 entirely (data loss): drop `marketing_job_transitions`, `marketing_jobs`,
 `outbox_events` in that order and delete `010_marketing_jobs.sql` from
 `crm_schema_migrations`.
+
+## Migration 016: `marketing_renders`
+
+One row per render attempt; its `id` is the attempt id used as the fence in
+`marketing_jobs.current_attempt_id` (new column). Columns: job, listing and
+version, `attempt_no` (unique per job, counts across render cycles), worker,
+`status` (`running`, `succeeded`, `failed`, `abandoned`), `review_status`
+(`pending_review`, `approved`, `rejected`, `superseded`), private `object_key`
+and `captions_key`, `bytes`, `sha256`, `input_fingerprint`, `qc`, `script`, voice
+provider, narration characters and estimated cost, duration, error, timestamps,
+reviewer and note, `purged_at`. A check allows review states only on succeeded
+renders with a stored, hashed object. The partial unique index
+`marketing_renders_one_approved` allows one approved render per
+`(property_id, property_version)`. Details: [WORKFLOW.md](WORKFLOW.md).

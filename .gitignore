@@ -16,13 +16,13 @@ backups/
 *.bak
 *.diff
 
-# Digital Studio: raw footage and generated media stay out of Git.
-renders/
-studio-media/
-*.mp4
-*.mov
-*.wav
-*.mp3
+# Digital Studio: local footage, generated reels, local object storage and pipeline
+# tools stay out of Git. Scoped to Studio's own folders so fonts, sounds and videos
+# used by the apps stay visible.
+/studio-media/
+/studio-renders/
+/studio-storage/
+/studio-tools/
 
 # Android signing material and build outputs: never commit (public repo).
 *.jks

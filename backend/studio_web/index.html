@@ -9,6 +9,7 @@
   <script type="module" src="./studio.js"></script>
 </head>
 <body>
+  <div id="environment" class="environment" role="note" hidden></div>
   <header class="bar">
     <div class="frame brand"><span class="mark" aria-hidden="true">L</span><strong>LEIA</strong><span class="divider"></span><span>Digital Studio</span>
       <button id="sign-out" class="secondary" hidden>Sign out</button>
@@ -30,6 +31,7 @@
       <div class="layout">
         <section class="panel">
           <div class="section-title"><h2>Marketing jobs</h2><button id="refresh" class="secondary">Refresh</button></div>
+          <p id="metrics" class="muted metrics" aria-live="polite"></p>
           <ul id="jobs"></ul>
           <p id="empty" class="muted" hidden>Jobs appear after a listing is approved.</p>
           <button id="more" class="secondary" hidden>Load more</button>

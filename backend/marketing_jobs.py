@@ -272,8 +272,11 @@ def transition(cursor, job_id, target, *, actor_id=None, reason=None, version=No
         # in the transition history.
         assignments += ["attempts = 0", "last_error = NULL", "next_attempt_at = clock_timestamp()"]
         reason = reason or f"Retry after: {job['last_error'] or 'unknown error'}"
+    elif job["status"] in ("awaiting_review", "approved") and target == "queued":
+        # Regenerate after review: a new render cycle with its own retry budget.
+        assignments += ["attempts = 0", "last_error = NULL", "next_attempt_at = clock_timestamp()"]
     if target != "processing":
-        assignments += ["locked_by = NULL", "locked_until = NULL"]
+        assignments += ["locked_by = NULL", "locked_until = NULL", "current_attempt_id = NULL"]
     cursor.execute(
         sql.SQL(
             "UPDATE public.marketing_jobs SET {}, version = version + 1, "

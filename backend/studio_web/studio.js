@@ -94,7 +94,7 @@ async function loadJobs(append = false) {
     button.className = "secondary";
     button.append(element("span", labelStatus(job.status)));
     button.addEventListener("click", () => run(button, async () => {
-      renderJob(await request(`${marketing}/jobs/${encodeURIComponent(job.id)}`));
+      await renderJob(await request(`${marketing}/jobs/${encodeURIComponent(job.id)}`));
     }));
     item.append(button);
     jobs.append(item);
@@ -104,7 +104,125 @@ async function loadJobs(append = false) {
   byId("more").hidden = !nextPage;
 }
 
-function renderJob(job) {
+async function reloadJob(jobId) {
+  await renderJob(await request(`${marketing}/jobs/${encodeURIComponent(jobId)}`));
+  await Promise.all([loadJobs(), loadMetrics()]);
+}
+
+function actionButton(label, handler, secondary = false) {
+  const button = element("button", label);
+  button.type = "button";
+  if (secondary) button.className = "secondary";
+  button.addEventListener("click", () => run(button, handler));
+  return button;
+}
+
+async function openLink(render, purpose, card) {
+  const link = await postJson(`${marketing}/renders/${encodeURIComponent(render.id)}/link`, { purpose });
+  if (purpose === "download") {
+    const anchor = element("a");
+    anchor.href = link.url;
+    anchor.download = link.filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    message(`Download started: ${link.filename}. The link expires in ${Math.round(link.ttl_seconds / 60)} minutes.`);
+    return;
+  }
+  card.querySelector("video")?.remove();
+  const video = element("video");
+  video.controls = true;
+  video.playsInline = true;
+  video.preload = "metadata";
+  video.src = link.url;
+  video.className = "preview";
+  card.append(video);
+  message(`Preview link expires in ${Math.round(link.ttl_seconds / 60)} minutes.`);
+}
+
+async function showRenders(job) {
+  const renders = await request(`${marketing}/jobs/${encodeURIComponent(job.id)}/renders`);
+  const section = element("section");
+  section.className = "renders";
+  section.append(element("h4", "Renders"));
+  if (!renders.length) {
+    const note = element("p", ["queued", "processing"].includes(job.status)
+      ? "Waiting for the render worker. Refresh in a moment." : "No renders yet.");
+    note.className = "muted";
+    section.append(note);
+  }
+  const hasApproved = renders.some((render) => render.review_status === "approved");
+  for (const render of renders) {
+    const card = element("article");
+    card.className = "render";
+    const state = render.review_status || render.status;
+    const seconds = render.seconds ? ` · ${render.seconds.toFixed(1)} s` : "";
+    card.append(element("p", `Attempt ${render.attempt_no} · ${labelStatus(state)}${seconds}`));
+    if (render.qc_verdict) {
+      const verdict = element("p", render.qc_verdict);
+      verdict.className = render.publishable ? "muted" : "warning";
+      card.append(verdict);
+    }
+    if (render.error) card.append(element("p", render.error));
+    if (render.review_note) card.append(element("p", `Review note: ${render.review_note}`));
+    const actions = element("div");
+    actions.className = "actions";
+    const available = render.status === "succeeded" && !render.purged
+      && ["pending_review", "approved"].includes(render.review_status);
+    if (available) {
+      actions.append(
+        actionButton("Preview", () => openLink(render, "preview", card), true),
+        actionButton("Download", () => openLink(render, "download", card), true),
+      );
+    }
+    if (render.review_status === "pending_review" && job.status === "awaiting_review") {
+      actions.append(
+        actionButton(hasApproved ? "Approve as replacement" : "Approve", async () => {
+          if (hasApproved && !window.confirm("Replace the currently approved reel with this one?")) return;
+          await postJson(`${marketing}/renders/${encodeURIComponent(render.id)}/approve`,
+            { version: job.version, replace: hasApproved });
+          message("Reel approved. Posting stays manual.");
+          await reloadJob(job.id);
+        }),
+        actionButton("Reject", () => reject(job, render, false), true),
+        actionButton("Reject and regenerate", () => reject(job, render, true), true),
+      );
+    }
+    card.append(actions);
+    section.append(card);
+  }
+  if (job.status === "approved") {
+    section.append(actionButton("Regenerate", async () => {
+      if (!window.confirm("Render a new version? The approved reel stays available until you approve a replacement.")) return;
+      await postJson(`${marketing}/jobs/${encodeURIComponent(job.id)}/regenerate`, { version: job.version });
+      await reloadJob(job.id);
+    }, true));
+  }
+  details.append(section);
+}
+
+async function reject(job, render, regenerate) {
+  const note = window.prompt("Reason for rejecting (optional):", "") ?? null;
+  if (note === null) return;
+  await postJson(`${marketing}/renders/${encodeURIComponent(render.id)}/reject`,
+    { version: job.version, regenerate, note: note.trim() || null });
+  message(regenerate ? "Rejected. A new render is queued." : "Render rejected.");
+  await reloadJob(job.id);
+}
+
+async function loadMetrics() {
+  const data = await request(`${marketing}/studio/metrics`);
+  const rate = data.renders_7d.failure_rate;
+  byId("metrics").textContent = [
+    `Queue ${data.queue.queued_due ?? 0}`,
+    `Rendering ${data.queue.processing ?? 0}`,
+    `Awaiting review ${data.queue.awaiting_review ?? 0}`,
+    `Failure rate (7 days) ${rate === null ? "–" : `${Math.round(rate * 100)}%`}`,
+    `Narration this month ₹${data.narration_month.estimated_inr}`,
+  ].join(" · ");
+}
+
+async function renderJob(job) {
   const snapshot = job.property_snapshot;
   const attached = snapshot.media?.some((file) => file.kind === "walkthrough");
   details.replaceChildren(
@@ -121,12 +239,12 @@ function renderJob(job) {
     button.type = "button";
     button.addEventListener("click", () => run(button, async () => {
       if (action === "cancel" && !window.confirm("Cancel this marketing job?")) return;
-      const updated = await postJson(`${marketing}/jobs/${encodeURIComponent(job.id)}/${action}`, { version: job.version });
-      renderJob(updated);
-      await loadJobs();
+      await postJson(`${marketing}/jobs/${encodeURIComponent(job.id)}/${action}`, { version: job.version });
+      await reloadJob(job.id);
     }));
     details.append(button);
   }
+  await showRenders(job);
   details.hidden = false;
 }
 
@@ -151,7 +269,7 @@ async function loadDrafts() {
 
 async function refreshWorkspace() {
   details.hidden = true;
-  await Promise.all([loadJobs(), loadDrafts()]);
+  await Promise.all([loadJobs(), loadDrafts(), loadMetrics()]);
 }
 
 async function run(button, work) {
@@ -234,4 +352,20 @@ contact.addEventListener("submit", (event) => {
   });
 });
 
+async function showEnvironment() {
+  const banner = byId("environment");
+  try {
+    const { environment, label } = await request(`${marketing}/studio/environment`, { auth: false });
+    banner.textContent = label;
+    banner.dataset.environment = environment;
+    banner.hidden = false;
+    if (environment !== "production") document.title = `[${environment.toUpperCase()}] LEIA Digital Studio`;
+  } catch {
+    banner.textContent = "Environment unknown. Check which server this is before reviewing.";
+    banner.dataset.environment = "unlabelled";
+    banner.hidden = false;
+  }
+}
+
+void showEnvironment();
 showLogin();

@@ -17,14 +17,24 @@ JobStatus = Literal[
     "cancelled",
 ]
 
-# Every status change goes through this table. M1 exposes only retry
-# (failed -> queued) and cancel; the rest are reserved for the render worker,
-# human review and social publishing milestones.
+# Every status change goes through this table.
+#   queued -> processing            worker claim (new render attempt)
+#   processing -> awaiting_review   fenced completion
+#   processing -> queued | failed   lease expiry / failure (bounded retries)
+#   awaiting_review -> approved     render approved, or replacement rejected while
+#                                   an earlier approved render stays current
+#   awaiting_review -> queued       reject and regenerate (new retry budget)
+#   awaiting_review -> cancelled    reject with nothing approved
+#   approved -> queued              regenerate; replacement needs explicit approval
+#   failed -> queued                admin retry (new retry budget)
+# publishing/published stay unused: posting is manual.
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "queued": frozenset({"processing", "cancelled"}),
     "processing": frozenset({"awaiting_review", "failed", "queued"}),
     "awaiting_review": frozenset({"approved", "queued", "cancelled"}),
-    "approved": frozenset({"publishing", "cancelled"}),
+    # approved -> queued: intentional regeneration. The approved render stays
+    # current until an explicit replacement is approved.
+    "approved": frozenset({"queued", "publishing", "cancelled"}),
     "publishing": frozenset({"published", "failed"}),
     "failed": frozenset({"queued", "cancelled"}),
     "published": frozenset(),
