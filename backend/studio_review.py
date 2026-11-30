@@ -27,6 +27,7 @@ from psycopg import sql
 from auth import require_admin, require_staff
 from database import get_connection
 from marketing_jobs import JobConflict, JobNotFound, read_job, scope, transition
+from studio_eligibility import media_problem, phone_problem
 from studio_render.storage_keys import parse_render_key
 from studio_storage import LINK_TTL_SECONDS, LocalStorage, StorageError, disposition, get_storage, verify_local
 
@@ -90,33 +91,17 @@ def public(row) -> dict:
 def eligibility(cursor, render) -> str | None:
     """None when the render may still be reviewed or shared."""
     row = cursor.execute(
-        """SELECT p.status, p.availability, p.version, j.property_snapshot AS snapshot, u.studio_phone
+        """SELECT p.status, p.availability, p.version, j.property_id, j.property_snapshot AS snapshot
            FROM public.marketing_jobs AS j
            JOIN public.properties AS p ON p.id = j.property_id
-           LEFT JOIN public.users AS u ON u.id = p.created_by
            WHERE j.id = %s;""", (render["job_id"],)).fetchone()
     if row is None or row["status"] != "approved" or row["availability"] != "available":
         return "This listing is no longer approved and available."
     if row["version"] != render["property_version"]:
         return "This listing changed after the reel was rendered."
     snapshot = row["snapshot"] or {}
-    shown_phone = (snapshot.get("agent") or {}).get("phone")
-    if shown_phone and shown_phone != row["studio_phone"]:
-        return "The agent's verified phone changed. Regenerate the reel."
-    media = snapshot.get("media") or []
-    stills = [m["id"] for m in media if m.get("kind") in ("cover", "photo")]
-    walks = [m["id"] for m in media if m.get("kind") == "walkthrough"]
-    if stills:
-        found = cursor.execute("SELECT count(*) AS n FROM public.property_media WHERE id = ANY(%s::uuid[]);",
-                               (stills,)).fetchone()["n"]
-        if found != len(set(stills)):
-            return "Listing photos used in this reel were removed."
-    if walks:
-        found = cursor.execute("SELECT count(*) AS n FROM public.studio_walkthroughs WHERE id = ANY(%s::uuid[]);",
-                               (walks,)).fetchone()["n"]
-        if found != len(set(walks)):
-            return "The walkthrough used in this reel was replaced or removed."
-    return None
+    return (phone_problem(cursor, row["property_id"], snapshot)
+            or media_problem(cursor, row["property_id"], snapshot))
 
 
 @router.get("/jobs/{job_id}/renders")

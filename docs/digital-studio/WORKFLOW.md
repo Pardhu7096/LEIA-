@@ -47,6 +47,14 @@ Tests: `backend/tests/test_studio_worker.py`.
 - **Crash after upload, before commit:** the attempt stays `running` with its key;
   the lease expires; the reaper abandons it; the next attempt uses a new key;
   cleanup deletes the abandoned object.
+- **Renderable at claim.** A job is cancelled instead of rendered when its listing is
+  no longer approved and available, is at a newer version, or its approved snapshot
+  has no photos or walkthrough (or names media that was since removed). Add the
+  media, resubmit and re-approve: the new version gets its own job.
+- **Re-checked at commit.** Completion re-checks the listing under the job lock. If it
+  was withdrawn, edited or lost media during the render, the attempt fails
+  permanently (`Listing changed during render`) and never becomes reviewable, so an
+  outdated version cannot reach approval. Approval and links check again.
 - **Cleanup** (`python studio_worker.py --cleanup`) deletes only: objects of
   `abandoned`/`failed` attempts finished more than 1 h ago; `rejected`/`superseded`
   renders reviewed more than 30 days ago (row kept, `purged_at` set); unknown
@@ -128,6 +136,75 @@ Sign in with the demo admin from `studio_demo.py`. Use `STUDIO_VOICE=silent`
 (and omit the recorded flags) if no test recordings exist. Port 8000 is used
 because `auth.ALLOWED_ORIGINS` already allows `http://127.0.0.1:8000`.
 
+## Targeted runs and dry run
+
+```bash
+python studio_worker.py --dry-run --job-id <job uuid>       # read-only report, exit 0 = would claim
+python studio_worker.py --dry-run --property-id <listing uuid>
+python studio_worker.py --once --job-id <job uuid>          # render exactly this job, if eligible
+python studio_worker.py --reap --job-id <job uuid>          # recover only this job's expired lease
+```
+
+- `--job-id` / `--property-id` restrict claiming and reaping to that job or listing.
+  Other jobs are never locked, cancelled or modified. A targeted `--once` that finds
+  nothing claimable prints the dry-run report and exits 2.
+- Against a non-local database: untargeted `--once`/`--reap` and every `--loop` are
+  refused; `--allow-remote-database` is still required.
+- `--dry-run` runs in a `READ ONLY` transaction without row locks. It never reaps,
+  claims, cancels, uploads, deletes or calls a voice provider. It checks: migration
+  016 applied; the job the run would pick (same order and rules as a claim); jobs
+  it would cancel and why; listing approved, available and at the job's version;
+  snapshot media present and still stored; walkthrough objects exist (storage
+  existence check only, so it does not need `--allow-remote-storage`); logo, fonts
+  and voice settings (paid voice needs `STUDIO_ALLOW_PAID=1`). Warnings (non-blocking):
+  placeholder logo, silent narration, no or changed agent phone, an approved render
+  that a new one would have to replace. Output holds ids, statuses and counts only.
+
+## Migrations 015 and 016
+
+`015_property_enquiries.sql` (LEIA Web, branch `feature/leia-web-mvp`) creates
+`property_enquiries`; `016_marketing_renders.sql` adds `marketing_jobs.current_attempt_id`
+and `marketing_renders`. They share no objects (both only reference
+`properties`/`users`). Checked on disposable PostgreSQL 18:
+
+- 015 → 016 and 016 → 015 (Studio first, Web later) produce identical schemas
+  (`pg_dump -s` diff empty); a tracked rerun is a no-op.
+- `migrate_crm.py` applies pending files by name in one transaction under an
+  advisory lock and records each name, so applying them on different days is safe.
+  015 has no `IF NOT EXISTS`; it relies on that tracking (never run it by hand twice).
+- Staging has no `leia_app` role; both grant blocks are skipped there.
+- Keep the release order 015 then 016 anyway.
+
+## Rollback and recovery
+
+| Situation | Action |
+|---|---|
+| Worker crashed mid-render | Wait for the lease (120 s), then `--reap --job-id <id>`; the job is requeued with backoff or failed at the retry limit. The orphaned object is removed by cleanup. |
+| Job `failed` (transient: storage, network, FFmpeg) | Fix the cause, then admin **Retry** in `/studio/` (new retry budget). |
+| Job cancelled: no photos or walkthrough | Add media in the Agent CRM, resubmit and re-approve. The new version gets a new job; check it with `--dry-run --property-id`. |
+| Job failed: `Listing changed during render` | Nothing to retry; the newer approved version has (or gets, via **Reconcile**) its own job. |
+| Agent's verified phone changed after approval | Renders of that snapshot cannot be previewed or approved. Re-approve the listing (new version) to capture the new phone. Known gap: regenerate reuses the old snapshot. |
+| Wrong render approved | **Regenerate**, then approve the new render with `replace` (old one becomes `superseded`). |
+| Leaked or unwanted R2 link | Links last 5 minutes and cannot be revoked; rotate the R2 access key in an emergency. |
+| Orphaned or expired objects | `--cleanup` (with `--allow-remote-storage` for R2). Never deletes running, pending-review or approved renders. |
+| Code rollback | Stop all workers first, then redeploy the previous API commit. Tables from 016 can stay: the M1/M2 code ignores them. |
+| Schema rollback of 016 (loses render history) | Stop workers and take a backup, then run the SQL below as the owner. R2 objects under `renders/` are not removed; list and delete them separately. Re-applying 016 afterwards is supported. |
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(72180411);  -- same lock as migrate_crm.py
+UPDATE public.marketing_jobs SET status = 'queued', locked_by = NULL, locked_until = NULL,
+       next_attempt_at = NULL, version = version + 1, updated_at = clock_timestamp()
+ WHERE status = 'processing';
+DROP TABLE IF EXISTS public.marketing_renders;
+ALTER TABLE public.marketing_jobs DROP COLUMN IF EXISTS current_attempt_id;
+DELETE FROM public.crm_schema_migrations WHERE name = '016_marketing_renders.sql';
+COMMIT;
+```
+
+Tested on a disposable database: rollback leaves 015 intact, and re-running
+`migrate_crm.py` restores an identical schema.
+
 ## Tests
 
 ```bash
@@ -136,7 +213,10 @@ TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55433/leia_studio_worker_test 
   $PY -m pytest tests/test_studio_worker.py -q
 ```
 
-Covers concurrent claims, expired-lease completion before reaping, stale
+Covers targeted claims that leave other jobs untouched, concurrent targeted claims,
+no duplicate render on rerun, media-less and outdated-version jobs, a listing edited
+during render, the read-only dry run (data unchanged, `READ ONLY` transaction, no
+writes or locks), the CLI guards, concurrent claims, expired-lease completion before reaping, stale
 completion after reclaim, crash after upload, cleanup, bounded and permanent
 retries, withdrawn listings, permissions, preview/download links, repeat and
 concurrent approval, replacement, reject/regenerate budgets, eligibility
@@ -155,5 +235,6 @@ re-checks and metrics, plus one real FFmpeg render when `LEIA_FFMPEG_DIR` and
    plus read access to listings, media and users' verified phone, and an R2
    token limited to the Studio bucket.
 5. Deploy the API (new routes) and confirm with the cookie fingerprint check.
-6. Run one local worker against staging with `--allow-remote-database
-   --allow-remote-storage`, the official logo and approved narration, for one job.
+6. Dry-run the chosen job against staging (`--dry-run --job-id … --allow-remote-database`),
+   then run exactly that job with `--once --job-id … --allow-remote-database
+   --allow-remote-storage`, the official logo and approved narration.

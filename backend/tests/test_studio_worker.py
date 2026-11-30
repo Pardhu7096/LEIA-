@@ -6,6 +6,7 @@ connection). Storage is a LocalStorage folder under pytest's tmp_path. The
 renderer is replaced by a fast fake except in the FFmpeg end-to-end test.
 """
 
+import json
 import os
 import sys
 import threading
@@ -217,12 +218,14 @@ LISTING = {
 }
 
 
-def approved_listing(database, http, storage, agent, admin):
+def approved_listing(database, http, storage, agent, admin, media=True):
     """Draft with a cover, a photo, a walkthrough object and a verified phone, then approve."""
     created = http.post("/staff/properties", json=LISTING, headers=headers(agent))
     assert created.status_code == 201, created.text
     listing = created.json()
     walk = uuid4()
+    if not media:
+        return _approve(database, http, agent, admin, listing)
     with database() as connection:
         connection.execute("INSERT INTO property_media (id, property_id, kind, content) VALUES (%s, %s, 'cover', %s)",
                            (uuid4(), listing["id"], jpeg()))
@@ -238,6 +241,10 @@ def approved_listing(database, http, storage, agent, admin):
     source = storage.root / "walk.mp4"
     source.write_bytes(b"walkthrough-bytes")
     storage.put_file(f"walkthroughs/{walk}.mp4", source, "video/mp4", "x")
+    return _approve(database, http, agent, admin, listing)
+
+
+def _approve(database, http, agent, admin, listing):
     submitted = http.post(f"/staff/properties/{listing['id']}/submit", json={"version": listing["version"]},
                           headers=headers(agent))
     assert submitted.status_code == 200, submitted.text
@@ -655,3 +662,210 @@ def test_real_render_through_worker(database, http, storage, tmp_path, quiet_que
     render = render_row(database, claim.attempt_id)
     assert render["qc"]["passed"] is True and render["qc"]["publishable"] is False
     assert storage.sha256(render["object_key"])[0] == render["sha256"]
+
+
+# ------------------------------------------------------------------ targeting, dry run, stale versions
+
+
+def test_scope_refuses_untargeted_remote_runs(monkeypatch):
+    def args(**kw):
+        base = dict(once=False, loop=False, reap=False, cleanup=False, dry_run=False, job_id=None, property_id=None)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@db.example.com/leia")
+    for bad in (args(once=True), args(reap=True), args(loop=True)):
+        with pytest.raises(SystemExit, match="non-local"):
+            worker.check_scope(bad)
+    worker.check_scope(args(once=True, job_id=uuid4()))
+    worker.check_scope(args(dry_run=True))
+    with pytest.raises(SystemExit, match="--once, --dry-run or --reap"):
+        worker.check_scope(args(cleanup=True, job_id=uuid4()))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@localhost/leia_demo")
+    worker.check_scope(args(once=True))  # local runs may still pick any job
+    with pytest.raises(SystemExit, match="--once, --dry-run or --reap"):
+        worker.check_scope(args(loop=True, property_id=uuid4()))
+
+
+def test_targeted_claim_leaves_other_jobs_untouched(database, http, storage, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    older_listing, older = approved_listing(database, http, storage, agent, admin)
+    newer_listing, newer = approved_listing(database, http, storage, agent, admin)
+    claim = worker.claim("w", job_id=newer["id"])
+    assert claim is not None and claim.job_id == newer["id"]  # not the older, first-in-line job
+    untouched = job_row(database, older["id"])
+    assert untouched["status"] == "queued" and untouched["version"] == older["version"]
+    assert worker.claim("w", job_id=newer["id"]) is None  # already processing: no second claim
+    by_listing = worker.claim("w", property_id=older_listing["id"])
+    assert by_listing is not None and by_listing.job_id == older["id"]
+    assert worker.claim("w", property_id=newer_listing["id"]) is None
+
+
+def test_targeted_concurrent_claims_render_once(database, http, storage, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job = approved_listing(database, http, storage, agent, admin)
+    results, barrier = [], threading.Barrier(4)
+
+    def run():
+        barrier.wait()
+        results.append(worker.claim(f"w-{threading.get_ident()}", job_id=job["id"]))
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len([r for r in results if r is not None]) == 1
+    with database() as connection:
+        assert connection.execute("SELECT count(*) AS n FROM marketing_renders WHERE job_id = %s",
+                                  (job["id"],)).fetchone()["n"] == 1
+
+
+def test_listing_without_media_is_cancelled_not_rendered(database, http, storage, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job = approved_listing(database, http, storage, agent, admin, media=False)
+    assert job["property_snapshot"]["media"] == []
+    assert worker.claim("w", job_id=job["id"]) is None
+    row = job_row(database, job["id"])
+    assert row["status"] == "cancelled" and row["attempts"] == 0
+    with database() as connection:
+        assert connection.execute("SELECT count(*) AS n FROM marketing_renders WHERE job_id = %s",
+                                  (job["id"],)).fetchone()["n"] == 0
+        reason = connection.execute("SELECT reason FROM marketing_job_transitions WHERE job_id = %s "
+                                    "ORDER BY created_at DESC LIMIT 1", (job["id"],)).fetchone()["reason"]
+    assert "no photos or walkthrough" in reason
+
+
+def test_outdated_version_job_is_cancelled_and_current_one_claimed(database, http, storage, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    listing, current = approved_listing(database, http, storage, agent, admin)
+    old_id = uuid4()
+    with database() as connection:  # a job left over from an earlier approved version, first in line
+        connection.execute(
+            """INSERT INTO marketing_jobs (id, property_id, property_version, job_type, status, property_snapshot,
+                   created_at)
+               SELECT %s, property_id, property_version - 1, job_type, 'queued', property_snapshot,
+                      created_at - interval '1 day'
+               FROM marketing_jobs WHERE id = %s""", (old_id, current["id"]))
+    claim = worker.claim("w", property_id=listing["id"])
+    assert claim is not None and claim.job_id == current["id"]
+    assert job_row(database, old_id)["status"] == "cancelled"
+
+
+def test_listing_edit_during_render_never_reaches_review(database, http, storage, settings, fake_render,
+                                                         quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    listing, job = approved_listing(database, http, storage, agent, admin)
+
+    def edit_listing():
+        with database() as connection:
+            connection.execute("UPDATE properties SET version = version + 1 WHERE id = %s", (listing["id"],))
+
+    claim, outcome = render_once(database, storage, settings, job["id"], hooks={"before_commit": edit_listing})
+    assert outcome == "failed"
+    render = render_row(database, claim.attempt_id)
+    assert render["status"] == "failed" and render["review_status"] is None
+    row = job_row(database, job["id"])
+    assert row["status"] == "failed" and "Listing changed during render" in row["last_error"]
+    assert row["current_attempt_id"] is None
+
+
+def table_state(database, job_id):
+    with database() as connection:
+        return {
+            "job": connection.execute("SELECT status, version, attempts, locked_until, current_attempt_id "
+                                      "FROM marketing_jobs WHERE id = %s", (job_id,)).fetchone(),
+            "jobs": connection.execute("SELECT count(*) AS n, max(updated_at) AS t FROM marketing_jobs").fetchone(),
+            "renders": connection.execute("SELECT count(*) AS n FROM marketing_renders").fetchone(),
+            "transitions": connection.execute("SELECT count(*) AS n FROM marketing_job_transitions").fetchone(),
+        }
+
+
+def test_dry_run_is_read_only_and_reports_the_job(database, http, storage, settings, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, other = approved_listing(database, http, storage, agent, admin)
+    _, job = approved_listing(database, http, storage, agent, admin)
+    stuck = worker.claim("w", job_id=other["id"])  # an expired lease a real run would reap
+    expire(database, stuck.job_id)
+    before = table_state(database, job["id"])
+    report = worker.inspect(job_id=job["id"], storage=storage, settings=settings)
+    assert report["would_claim"] is True, report
+    assert report["job"]["job_id"] == str(job["id"]) and report["job"]["photos"] == 2
+    assert report["job"]["walkthroughs"] == 1
+    assert {c["check"] for c in report["checks"] if not c["ok"]} == {"logo_official", "narration"}
+    assert "+91" not in json.dumps(report)  # no phone numbers in the report
+    assert table_state(database, job["id"]) == before
+    assert job_row(database, other["id"])["status"] == "processing"  # dry run never reaps
+
+
+def test_dry_run_runs_in_a_read_only_transaction(database, monkeypatch):
+    seen = []
+
+    class Spy:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def execute(self, query, *args):
+            seen.append(" ".join(str(query).split()))
+            return self.inner.execute(query, *args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    class Conn:
+        def __enter__(self):
+            self.inner = database().__enter__()
+            return self
+
+        def cursor(self):
+            return Spy(self.inner.cursor())
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    monkeypatch.setattr(worker, "get_connection", Conn)
+    worker.inspect(job_id=uuid4())
+    assert seen[0] == "SET TRANSACTION READ ONLY;"
+    assert not any(word in q.upper() for q in seen for word in ("UPDATE ", "INSERT ", "DELETE ", "FOR UPDATE"))
+
+
+def test_dry_run_explains_blocked_jobs(database, http, storage, settings, quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, bare = approved_listing(database, http, storage, agent, admin, media=False)
+    report = worker.inspect(job_id=bare["id"], storage=storage, settings=settings)
+    assert report["would_claim"] is False
+    assert report["would_cancel"][0]["job_id"] == str(bare["id"])
+    assert job_row(database, bare["id"])["status"] == "queued"  # reported, not cancelled
+
+    _, job = approved_listing(database, http, storage, agent, admin)
+    walk = next(m["id"] for m in job["property_snapshot"]["media"] if m["kind"] == "walkthrough")
+    storage.delete(f"walkthroughs/{walk}.mp4")
+    report = worker.inspect(job_id=job["id"], storage=storage, settings=None, settings_error="not set")
+    failed = {c["check"] for c in report["checks"] if not c["ok"] and c["blocking"]}
+    assert failed == {"walkthrough_object_exists", "render_settings"} and report["would_claim"] is False
+
+
+def test_cli_dry_run_and_targeted_once(database, http, storage, settings, fake_render, quiet_queue, monkeypatch,
+                                       capsys):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, first = approved_listing(database, http, storage, agent, admin)
+    _, job = approved_listing(database, http, storage, agent, admin)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55433/leia_studio_worker_test")
+    monkeypatch.setenv("STUDIO_LOGO_PATH", str(settings.logo))
+    monkeypatch.setenv("LEIA_STUDIO_FONTS", str(settings.fonts_dir))
+    monkeypatch.setenv("STUDIO_VOICE", "silent")
+    assert worker.main(["--dry-run", "--job-id", str(job["id"])]) == 0
+    assert json.loads(capsys.readouterr().out)["job"]["job_id"] == str(job["id"])
+    assert job_row(database, job["id"])["status"] == "queued"
+    assert worker.main(["--once", "--job-id", str(job["id"])]) == 0
+    assert job_row(database, job["id"])["status"] == "awaiting_review"
+    assert job_row(database, first["id"])["status"] == "queued"  # the older job was not processed
+    capsys.readouterr()
+    assert worker.main(["--once", "--job-id", str(job["id"])]) == 2  # nothing claimable: report, no render
+    assert json.loads(capsys.readouterr().out)["would_claim"] is False
+    with database() as connection:
+        assert connection.execute("SELECT count(*) AS n FROM marketing_renders WHERE job_id = %s",
+                                  (job["id"],)).fetchone()["n"] == 1

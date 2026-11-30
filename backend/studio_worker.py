@@ -4,6 +4,12 @@ Run locally (one process is enough):
     python studio_worker.py --once        # reap, then render at most one job
     python studio_worker.py --loop        # keep polling
     python studio_worker.py --cleanup     # delete abandoned and expired objects
+    python studio_worker.py --dry-run --job-id <uuid>   # read-only: what would --once do?
+    python studio_worker.py --once --job-id <uuid>      # render exactly this job, if eligible
+
+Targeting: ``--job-id`` / ``--property-id`` restrict claims and reaping to that
+job or listing; nothing else is locked or modified. Against a non-local database
+an untargeted ``--once``/``--reap`` and any ``--loop`` are refused.
 
 Correctness rules
 - Claim: ``FOR UPDATE SKIP LOCKED`` on a due queued job, in one transaction that
@@ -44,6 +50,7 @@ from psycopg.types.json import Jsonb
 
 from database import get_connection
 from marketing_jobs import clean_error, record_transition, transition
+from studio_eligibility import listing_problem, media_problem, phone_problem, snapshot_media
 from studio_render import placeholders
 from studio_render.compose import ComposeError
 from studio_render.pipeline import RENDERER_VERSION, RenderAborted, render_reel
@@ -101,34 +108,39 @@ def backoff_seconds(attempts: int, rng=random) -> int:
 # ------------------------------------------------------------------ queue
 
 
-def listing_eligible(cursor, property_id, property_version) -> str | None:
-    """None when the listing is still approved, available and at this version."""
-    row = cursor.execute(
-        "SELECT status, availability, version FROM public.properties WHERE id = %s;", (property_id,),
-    ).fetchone()
-    if row is None:
-        return "Listing no longer exists"
-    if row["status"] != "approved" or row["availability"] != "available":
-        return "Listing is no longer approved and available"
-    if row["version"] != property_version:
-        return "Listing changed after approval"
-    return None
+listing_eligible = listing_problem  # kept name: None when approved, available and at this version
 
 
-def claim(worker_id: str, lease: int = LEASE_SECONDS) -> Claim | None:
+def render_problem(cursor, property_id, property_version, snapshot) -> str | None:
+    """Why this job's snapshot can no longer become a reviewable reel (None = renderable)."""
+    return listing_problem(cursor, property_id, property_version) or media_problem(cursor, property_id, snapshot)
+
+
+# A claim may be narrowed to one job or one listing. Both NULL = any due job.
+TARGET = "(%(job)s::uuid IS NULL OR id = %(job)s::uuid) AND (%(prop)s::uuid IS NULL OR property_id = %(prop)s::uuid)"
+
+
+def claim(worker_id: str, lease: int = LEASE_SECONDS, *, job_id=None, property_id=None) -> Claim | None:
+    """Claim the oldest due queued job, optionally only ``job_id`` and/or jobs of ``property_id``.
+
+    Jobs that can no longer render (listing withdrawn or changed, snapshot without
+    usable media) are cancelled inside the target instead of being rendered.
+    Nothing outside the target is read for update or modified."""
+    target = {"job": job_id, "prop": property_id}
     with get_connection() as connection, connection.cursor() as cursor:
         while True:
             job = cursor.execute(
-                """SELECT id, property_id, property_version, attempts, max_attempts, property_snapshot
+                f"""SELECT id, property_id, property_version, attempts, max_attempts, property_snapshot
                    FROM public.marketing_jobs
                    WHERE status = 'queued'
                      AND (next_attempt_at IS NULL OR next_attempt_at <= clock_timestamp())
+                     AND {TARGET}
                    ORDER BY created_at, id
-                   FOR UPDATE SKIP LOCKED LIMIT 1;""",
+                   FOR UPDATE SKIP LOCKED LIMIT 1;""", target,
             ).fetchone()
             if job is None:
                 return None
-            reason = listing_eligible(cursor, job["property_id"], job["property_version"])
+            reason = render_problem(cursor, job["property_id"], job["property_version"], job["property_snapshot"])
             if reason is None:
                 break
             transition(cursor, job["id"], "cancelled", reason=reason)
@@ -192,8 +204,20 @@ def record_keys(claim_: Claim, object_key: str, captions_key: str) -> None:
         )
 
 
-def complete(claim_: Claim, *, sha256: str, size: int, result, fingerprint: str, duration_ms: int) -> None:
+def complete(claim_: Claim, *, sha256: str, size: int, result, fingerprint: str, duration_ms: int) -> str:
+    """Commit a verified upload as ready for review. Returns the new job status.
+
+    The listing is re-checked under the job lock: if it was withdrawn, edited to a
+    new version or lost its media while rendering, the attempt fails permanently
+    and never becomes reviewable, so an outdated version cannot reach approval."""
     with fenced(claim_) as cursor:
+        stale = render_problem(cursor, claim_.property_id, claim_.property_version, claim_.snapshot)
+        if stale:
+            job = cursor.execute(
+                "SELECT id, attempts, max_attempts, current_attempt_id FROM public.marketing_jobs WHERE id = %s;",
+                (claim_.job_id,)).fetchone()
+            return _requeue_or_fail(cursor, job, f"Listing changed during render: {stale}",
+                                    permanent=True, render_status="failed")
         updated = cursor.execute(
             """UPDATE public.marketing_renders SET status = 'succeeded', review_status = 'pending_review',
                    sha256 = %s, bytes = %s, qc = %s, script = %s, voice_provider = %s,
@@ -213,6 +237,7 @@ def complete(claim_: Claim, *, sha256: str, size: int, result, fingerprint: str,
                WHERE id = %s;""", (claim_.job_id,))
         record_transition(cursor, claim_.job_id, "processing", "awaiting_review", None,
                           f"Render attempt {claim_.attempt_no} ready for review")
+        return "awaiting_review"
 
 
 def _requeue_or_fail(cursor, job, error: str, *, permanent: bool, render_status: str) -> str:
@@ -260,15 +285,16 @@ def abandon_own(claim_: Claim, reason: str) -> None:
                WHERE id = %s AND status = 'running';""", (clean_error(reason), claim_.attempt_id))
 
 
-def reap() -> int:
-    """Expired leases: abandon the attempt, requeue with backoff or fail at the retry limit."""
+def reap(*, job_id=None, property_id=None) -> int:
+    """Expired leases: abandon the attempt, requeue with backoff or fail at the retry limit.
+    With a target, only that job or listing's jobs are touched."""
     count = 0
     while True:
         with get_connection() as connection, connection.cursor() as cursor:
             job = cursor.execute(
-                """SELECT id, attempts, max_attempts, current_attempt_id FROM public.marketing_jobs
-                   WHERE status = 'processing' AND locked_until <= clock_timestamp()
-                   FOR UPDATE SKIP LOCKED LIMIT 1;""").fetchone()
+                f"""SELECT id, attempts, max_attempts, current_attempt_id FROM public.marketing_jobs
+                   WHERE status = 'processing' AND locked_until <= clock_timestamp() AND {TARGET}
+                   FOR UPDATE SKIP LOCKED LIMIT 1;""", {"job": job_id, "prop": property_id}).fetchone()
             if job is None:
                 return count
             target = _requeue_or_fail(cursor, job, "Lease expired: worker stopped or crashed",
@@ -387,8 +413,12 @@ def process(claim_: Claim, storage, settings: Settings, *, lease: int = LEASE_SE
             if "before_commit" in hooks:
                 hooks["before_commit"]()
             elapsed = int((time.monotonic() - started) * 1000)
-            complete(claim_, sha256=sha, size=size, result=result,
-                     fingerprint=fingerprint(claim_, settings, result), duration_ms=elapsed)
+            status = complete(claim_, sha256=sha, size=size, result=result,
+                              fingerprint=fingerprint(claim_, settings, result), duration_ms=elapsed)
+        if status != "awaiting_review":
+            event("failed", job_id=claim_.job_id, attempt_id=claim_.attempt_id, permanent=True, next=status,
+                  error_class="Listing changed during render")
+            return status
         event("completed", job_id=claim_.job_id, attempt_id=claim_.attempt_id, duration_ms=elapsed,
               narration_chars=result.narration_chars, cost_micro_inr=result.narration_cost_micro_inr)
         return "awaiting_review"
@@ -458,6 +488,115 @@ def should_delete(row, last_modified, now, abandoned_grace, orphan_grace, retent
     return False, False
 
 
+# ------------------------------------------------------------------ dry run
+
+
+def inspect(*, job_id=None, property_id=None, storage=None, settings=None, settings_error=None) -> dict:
+    """Strictly read-only report of what ``--once`` with the same target would do.
+
+    Runs in a READ ONLY transaction without row locks, never reaps, claims,
+    cancels, uploads or deletes, and never calls a voice provider. Storage is only
+    asked whether walkthrough objects exist. The report holds ids, statuses and
+    counts; no phones, owner data or credentials."""
+    target = {"job": job_id, "prop": property_id}
+    report = {"mode": "dry-run", "target": {"job_id": str(job_id) if job_id else None,
+                                            "property_id": str(property_id) if property_id else None},
+              "checks": [], "would_cancel": [], "job": None, "would_claim": False}
+
+    def check(name, ok, detail=None, blocking=True):
+        item = {"check": name, "ok": bool(ok), "blocking": blocking}
+        if detail:
+            item["detail"] = detail
+        report["checks"].append(item)
+        return ok
+
+    walks: list[str] = []
+    with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SET TRANSACTION READ ONLY;")
+        schema = cursor.execute(
+            """SELECT to_regclass('public.marketing_renders') IS NOT NULL AS renders,
+                      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                              AND table_name = 'marketing_jobs' AND column_name = 'current_attempt_id') AS fence;"""
+        ).fetchone()
+        if not check("migration_016_applied", schema["renders"] and schema["fence"],
+                     None if schema["renders"] and schema["fence"] else
+                     "marketing_renders or marketing_jobs.current_attempt_id is missing"):
+            return report
+        untargeted = "" if (job_id or property_id) else "AND status = 'queued'"
+        jobs = cursor.execute(
+            f"""SELECT id, property_id, property_version, status, attempts, max_attempts, next_attempt_at,
+                       property_snapshot,
+                       (status = 'queued' AND (next_attempt_at IS NULL
+                                               OR next_attempt_at <= clock_timestamp())) AS due
+                FROM public.marketing_jobs WHERE {TARGET} {untargeted}
+                ORDER BY created_at, id LIMIT 200;""", target).fetchall()
+        report["jobs_in_target"] = [{"job_id": str(j["id"]), "status": j["status"],
+                                     "property_version": j["property_version"], "due": j["due"]} for j in jobs]
+        selected = None
+        for job in jobs:  # same order and rules as claim()
+            if not job["due"]:
+                continue
+            reason = render_problem(cursor, job["property_id"], job["property_version"], job["property_snapshot"])
+            if reason:
+                report["would_cancel"].append({"job_id": str(job["id"]), "reason": reason})
+                continue
+            selected = job
+            break
+        if not check("claimable_job_in_target", selected is not None,
+                     None if selected else "no queued, due and renderable job matches the target"):
+            return report
+        snapshot = selected["property_snapshot"] or {}
+        stills, walks = snapshot_media(snapshot)
+        title = cursor.execute("SELECT title FROM public.properties WHERE id = %s;",
+                               (selected["property_id"],)).fetchone()
+        report["job"] = {"job_id": str(selected["id"]), "property_id": str(selected["property_id"]),
+                         "title": title["title"] if title else None,
+                         "property_version": selected["property_version"],
+                         "attempts": selected["attempts"], "max_attempts": selected["max_attempts"],
+                         "photos": len(stills), "walkthroughs": len(walks)}
+        check("listing_approved_available_current_version", True)
+        check("snapshot_media_present", True)
+        phone = phone_problem(cursor, selected["property_id"], snapshot)
+        check("agent_phone_current", phone is None, phone, blocking=False)
+        check("agent_phone_in_reel", bool((snapshot.get("agent") or {}).get("phone")),
+              None if (snapshot.get("agent") or {}).get("phone") else "no verified phone; end card omitted",
+              blocking=False)
+        approved = cursor.execute(
+            """SELECT count(*) AS n FROM public.marketing_renders WHERE property_id = %s
+               AND property_version = %s AND review_status = 'approved';""",
+            (selected["property_id"], selected["property_version"])).fetchone()["n"]
+        check("no_approved_render_for_version", approved == 0,
+              None if approved == 0 else "an approved render exists; a new one needs replace approval",
+              blocking=False)
+        report["other_queued_jobs_untouched"] = cursor.execute(
+            f"SELECT count(*) AS n FROM public.marketing_jobs WHERE status = 'queued' AND NOT ({TARGET});",
+            target).fetchone()["n"] if (job_id or property_id) else 0
+
+    if storage is None:
+        check("storage_configured", False, "set STUDIO_STORAGE / STUDIO_S3_BUCKET")
+    else:
+        for walk in walks:
+            check("walkthrough_object_exists", storage.exists(f"walkthroughs/{walk}.mp4"), walk)
+    if settings is None:
+        check("render_settings", False, settings_error or "set STUDIO_LOGO_PATH, LEIA_STUDIO_FONTS, STUDIO_VOICE")
+    else:
+        check("logo_file", settings.logo.is_file(), None if settings.logo.is_file() else "logo file missing")
+        check("logo_official", not placeholders.is_placeholder(settings.logo),
+              None if not placeholders.is_placeholder(settings.logo) else "placeholder logo: INTERNAL TEST only",
+              blocking=False)
+        check("fonts_dir", settings.fonts_dir.is_dir())
+        if settings.voice == "sarvam":
+            check("paid_voice_allowed", settings.allow_paid, None if settings.allow_paid else "STUDIO_ALLOW_PAID=1 needed")
+        elif settings.voice == "recorded":
+            folder = (settings.recorded_root / report["job"]["property_id"]) if settings.recorded_root else None
+            ok = bool(folder and folder.is_dir() and any(folder.glob("*.wav")))
+            check("recorded_narration", ok, None if ok else "no recordings for this listing")
+        elif settings.voice == "silent":
+            check("narration", False, "silent voice: no narration", blocking=False)
+    report["would_claim"] = all(c["ok"] for c in report["checks"] if c["blocking"])
+    return report
+
+
 # ------------------------------------------------------------------ CLI
 
 
@@ -469,33 +608,72 @@ def check_targets(allow_remote_db: bool, allow_remote_storage: bool) -> None:
         raise SystemExit("Refusing remote storage. Set STUDIO_STORAGE=local or pass --allow-remote-storage.")
 
 
+def database_is_local() -> bool:
+    return (urlparse(os.getenv("DATABASE_URL", "")).hostname or "") in ("localhost", "127.0.0.1", "::1")
+
+
+def check_scope(args) -> None:
+    """Targeting rules that keep a run from touching unrelated jobs."""
+    targeted = bool(args.job_id or args.property_id)
+    if targeted and (args.loop or args.cleanup):
+        raise SystemExit("--job-id/--property-id work with --once, --dry-run or --reap only.")
+    if not database_is_local():
+        if args.loop:
+            raise SystemExit("Refusing --loop against a non-local database. Use --once with --job-id.")
+        if (args.once or args.reap) and not targeted:
+            raise SystemExit("Refusing an untargeted run against a non-local database. "
+                             "Pass --job-id or --property-id (check it first with --dry-run).")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--once", action="store_true")
-    mode.add_argument("--loop", action="store_true")
-    mode.add_argument("--reap", action="store_true")
-    mode.add_argument("--cleanup", action="store_true")
+    mode.add_argument("--once", action="store_true", help="reap, then render at most one job")
+    mode.add_argument("--loop", action="store_true", help="keep polling (local database only)")
+    mode.add_argument("--reap", action="store_true", help="requeue or fail expired leases")
+    mode.add_argument("--cleanup", action="store_true", help="delete abandoned and expired objects")
+    mode.add_argument("--dry-run", action="store_true",
+                      help="read-only: report what --once with the same target would do")
+    parser.add_argument("--job-id", type=UUID, help="only this marketing job")
+    parser.add_argument("--property-id", type=UUID, help="only jobs of this listing")
     parser.add_argument("--poll-seconds", type=float, default=10.0)
     parser.add_argument("--worker-id", default=f"{socket.gethostname()}-{os.getpid()}"[:100])
     parser.add_argument("--allow-remote-database", action="store_true")
     parser.add_argument("--allow-remote-storage", action="store_true")
     args = parser.parse_args(argv)
-    check_targets(args.allow_remote_database, args.allow_remote_storage)
+    # A dry run only reads storage (existence checks), so it does not need the storage flag.
+    check_targets(args.allow_remote_database, args.allow_remote_storage or args.dry_run)
+    check_scope(args)
+    target = {"job_id": args.job_id, "property_id": args.property_id}
+    if args.dry_run:
+        try:
+            storage = get_storage()
+        except Exception:  # noqa: BLE001 - reported as a failed check, not raised
+            storage = None
+        try:
+            settings, settings_error = Settings.from_env(), None
+        except SystemExit as error:
+            settings, settings_error = None, str(error)
+        report = inspect(storage=storage, settings=settings, settings_error=settings_error, **target)
+        print(json.dumps(report, indent=2, default=str))
+        return 0 if report["would_claim"] else 2
     storage = get_storage()
     if args.cleanup:
         print(cleanup(storage))
         return 0
     if args.reap:
-        print({"reaped": reap()})
+        print({"reaped": reap(**target)})
         return 0
     settings = Settings.from_env()
     while True:
-        reap()
-        found = claim(args.worker_id)
+        reap(**target)
+        found = claim(args.worker_id, **target)
         if found:
             outcome = process(found, storage, settings)
             print(f"{found.job_id}: {outcome}")
+        elif args.once and (args.job_id or args.property_id):
+            print(json.dumps(inspect(storage=storage, settings=settings, **target), indent=2, default=str))
+            return 2  # nothing in the target could be claimed; the report says why
         if args.once:
             return 0
         if not found:
