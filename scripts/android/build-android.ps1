@@ -95,17 +95,31 @@ foreach ($dir in @($tc.caches.gradle_user_home, $tc.caches.npm_cache, $tc.caches
 
 # ------------------------------------------------------------------ signing inputs
 $script:ksPass = $null
-function Invoke-WithKeystorePassword([scriptblock]$Command) {
+$script:privateKeyPass = $null
+if ($env:LEIA_ANDROID_KEY_PASSWORD) {
+    if ($Signing -eq 'release') {
+        $script:privateKeyPass = ConvertTo-SecureString $env:LEIA_ANDROID_KEY_PASSWORD -AsPlainText -Force
+    }
+    Remove-Item Env:LEIA_ANDROID_KEY_PASSWORD
+}
+function Invoke-WithKeystorePassword([scriptblock]$Command, [switch]$IncludePrivateKeyPassword) {
     # The password lives only in memory as a SecureString. It is placed in this process's
     # environment just for the one keytool/apksigner call that reads it (env:, never argv),
     # then removed, so npm install scripts, Expo and Gradle never inherit it.
     $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($script:ksPass)
+    $keyBstr = [IntPtr]::Zero
     try {
         $env:LEIA_KEYSTORE_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        if ($IncludePrivateKeyPassword) {
+            $keyPassword = if ($script:privateKeyPass) { $script:privateKeyPass } else { $script:ksPass }
+            $keyBstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($keyPassword)
+            $env:LEIA_ANDROID_KEY_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyBstr)
+        }
         & $Command
     } finally {
-        Remove-Item Env:LEIA_KEYSTORE_PASSWORD -ErrorAction SilentlyContinue
+        Remove-Item Env:LEIA_KEYSTORE_PASSWORD, Env:LEIA_ANDROID_KEY_PASSWORD -ErrorAction SilentlyContinue
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        if ($keyBstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($keyBstr) }
     }
 }
 if ($Signing -eq 'release') {
@@ -311,11 +325,12 @@ if ($Signing -eq 'release') {
     Invoke-WithKeystorePassword {
         Invoke-Logged 'apksigner sign' {
             & $javaExe -jar $apksignerJar sign --ks $ksFull --ks-key-alias $KeyAlias `
-                --ks-pass env:LEIA_KEYSTORE_PASSWORD --key-pass env:LEIA_KEYSTORE_PASSWORD `
+                --ks-pass env:LEIA_KEYSTORE_PASSWORD --key-pass env:LEIA_ANDROID_KEY_PASSWORD `
                 --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --out $signed $unsigned
         }
-    }
+    } -IncludePrivateKeyPassword
     $script:ksPass.Dispose()
+    if ($script:privateKeyPass) { $script:privateKeyPass.Dispose() }
     $apk = $signed
 }
 
