@@ -2,7 +2,15 @@ import type { StaffFetch } from "../lib/staffSession";
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
 
-import { canReopen, REOPEN_REASON_MAX, REOPEN_WARNING, reopenRequest } from "../lib/listingLifecycle";
+import {
+  Availability,
+  availabilityActions,
+  availabilityRequest,
+  canReopen,
+  REOPEN_REASON_MAX,
+  REOPEN_WARNING,
+  reopenRequest,
+} from "../lib/listingLifecycle";
 
 import {
   errorMessage,
@@ -12,6 +20,7 @@ import {
 } from "../lib/propertyApi";
 import { styles as s } from "../styles/property.styles";
 import PropertyDraftForm from "./PropertyDraftForm";
+import PropertyEnquiries from "./PropertyEnquiries";
 import PropertyMedia from "./PropertyMedia";
 
 type Props = {
@@ -32,6 +41,7 @@ export default function PropertyWorkspace({
   const [editor, setEditor] = useState<{ id: string | null } | null>(null);
   const [mediaDraft, setMediaDraft] = useState<PropertySummary | null>(null);
   const [mediaBusy, setMediaBusy] = useState(false);
+  const [enquiryProperty, setEnquiryProperty] = useState<string | null>(null);
   const [success, setSuccess] = useState("");
   const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
@@ -49,6 +59,10 @@ export default function PropertyWorkspace({
   >(null);
   // Admin only: confirmation for moving an approved listing back to draft.
   const [reopening, setReopening] = useState<{ id: string; reason: string } | null>(null);
+  // Admin only: confirmation for marking a listing sold, withdrawn or available again.
+  const [availabilityChange, setAvailabilityChange] = useState<
+    { id: string; target: Availability; label: string; warning: string; reason: string } | null
+  >(null);
 
   // Admin only: confirm the recorded RERA number against the registration documents (migration 014).
   async function verifyRera(verified: boolean) {
@@ -97,6 +111,35 @@ export default function PropertyWorkspace({
       }));
       setReview(null);
       setSuccess(action === "submit" ? "Submitted for admin review." : "Published to LEIA search.");
+      setRefresh((value) => value + 1);
+    } catch (error) {
+      setActionError({ id: property.id, message: errorMessage(error) });
+    } finally {
+      actionInFlight.current = false;
+      setActionBusy(false);
+      onBusyChange(false);
+    }
+  }
+
+  async function changeAvailability(property: PropertySummary) {
+    if (!availabilityChange || actionInFlight.current) return;
+    setActionError(null);
+    let request;
+    try {
+      request = availabilityRequest(property, availabilityChange.target, availabilityChange.reason);
+    } catch (error) {
+      setActionError({ id: property.id, message: errorMessage(error) });
+      return;
+    }
+    actionInFlight.current = true;
+    setActionBusy(true);
+    onBusyChange(true);
+    try {
+      await readResponse(await authFetch(request.path, request.init));
+      setSuccess(availabilityChange.target === "available"
+        ? "Listing marked available again."
+        : `Listing marked ${availabilityChange.target}. Customers no longer see it.`);
+      setAvailabilityChange(null);
       setRefresh((value) => value + 1);
     } catch (error) {
       setActionError({ id: property.id, message: errorMessage(error) });
@@ -265,6 +308,20 @@ export default function PropertyWorkspace({
                 <Text style={s.secondaryText}>Edit draft</Text>
               </Pressable>
             ) : null}
+            {enquiryProperty === property.id ? (
+              <PropertyEnquiries propertyId={property.id} authFetch={authFetch} onClose={() => setEnquiryProperty(null)} />
+            ) : (
+              // Every status: a listing reopened for edits (draft or submitted again)
+              // keeps the enquiries it received while it was public.
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Consultation enquiries for ${property.title}`}
+                style={s.secondary}
+                onPress={() => setEnquiryProperty(property.id)}
+              >
+                <Text style={s.secondaryText}>Consultation enquiries</Text>
+              </Pressable>
+            )}
             {mediaDraft?.id === property.id ? (
               <>
                 <PropertyMedia
@@ -324,7 +381,7 @@ export default function PropertyWorkspace({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Reopen for edits: ${property.title}`}
-                disabled={Boolean(editor || review || mediaDraft || reopening) || actionBusy}
+                disabled={Boolean(editor || review || mediaDraft || reopening || availabilityChange) || actionBusy}
                 style={s.secondary}
                 onPress={() => {
                   setSuccess("");
@@ -369,6 +426,62 @@ export default function PropertyWorkspace({
                     onPress={() => void reopenListing(property)}
                   >
                     <Text style={s.buttonText}>Reopen as draft</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+            {availabilityChange?.id !== property.id
+              ? availabilityActions(role, property).map((action) => (
+                <Pressable
+                  key={action.target}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${action.label}: ${property.title}`}
+                  disabled={Boolean(editor || review || mediaDraft || reopening || availabilityChange) || actionBusy}
+                  style={s.secondary}
+                  onPress={() => {
+                    setSuccess("");
+                    setActionError(null);
+                    setAvailabilityChange({ id: property.id, ...action, reason: "" });
+                  }}
+                >
+                  <Text style={s.secondaryText}>{action.label}</Text>
+                </Pressable>
+              ))
+              : null}
+            {availabilityChange?.id === property.id ? (
+              <View style={s.panel} accessibilityLabel="Confirm availability change">
+                <Text style={s.propertyTitle}>{availabilityChange.label}: “{property.title}”</Text>
+                <Text style={s.error}>{availabilityChange.warning}</Text>
+                <Text style={s.label}>Reason (saved in the audit log)</Text>
+                <TextInput
+                  accessibilityLabel="Reason for the availability change"
+                  style={[s.input, s.multiline]}
+                  multiline
+                  maxLength={REOPEN_REASON_MAX}
+                  editable={!actionBusy}
+                  placeholder={availabilityChange.target === "available" ? "For example: sale fell through" : "For example: owner confirmed the sale"}
+                  value={availabilityChange.reason}
+                  onChangeText={(reason) => setAvailabilityChange({ ...availabilityChange, reason })}
+                />
+                <View style={s.actions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={s.secondary}
+                    disabled={actionBusy}
+                    onPress={() => {
+                      setAvailabilityChange(null);
+                      setActionError(null);
+                    }}
+                  >
+                    <Text style={s.secondaryText}>Cancel</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[s.button, actionBusy && s.disabled]}
+                    disabled={actionBusy}
+                    onPress={() => void changeAvailability(property)}
+                  >
+                    <Text style={s.buttonText}>{availabilityChange.label}</Text>
                   </Pressable>
                 </View>
               </View>

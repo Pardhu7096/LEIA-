@@ -1934,6 +1934,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
     import main
     import nearby_places
     import property_media
+    import public_properties
 
     connect = database
     filters = {"bedrooms": 3, "location": "Visakhapatnam"}
@@ -1948,7 +1949,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
     monkeypatch.setenv("GOOGLE_ROUTES_API_KEY", "test-only")
     monkeypatch.setattr(groq, "Groq", lambda **kwargs: fake_groq)
     monkeypatch.setattr(main, "client", fake_groq)
-    for module in (main, property_media, auth, nearby_places):
+    for module in (main, property_media, auth, nearby_places, public_properties):
         if hasattr(module, "get_connection"):
             monkeypatch.setattr(module, "get_connection", connect)
     monkeypatch.setattr(
@@ -1986,6 +1987,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
         responses = {
             "GET /properties": http.get("/properties"),
             "GET /properties (filtered)": http.get("/properties", params=filters),
+            "GET property detail": http.get(f"/properties/{pid}"),
             "GET gallery": http.get(f"/properties/{pid}/gallery"),
             "GET panoramas": http.get(f"/properties/{pid}/panoramas"),
             "GET nearby": http.get(f"/properties/{pid}/nearby", params={"category": "schools"}, headers=c),
@@ -2001,6 +2003,7 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
         for staff_path in (path, "/staff/properties", "/staff/marketing/jobs"):
             assert http.get(staff_path, headers=c).status_code == 403, staff_path
 
+    assert responses["GET property detail"].status_code == 200
     assert responses["GET nearby"].status_code == 200, responses["GET nearby"].text
     assert responses["GET nearby"].json()["places"], "Nearby Places still works"
     assert responses["GET /properties"].status_code == 200
@@ -2009,3 +2012,352 @@ def test_no_customer_reachable_endpoint_exposes_exact_coordinates(database, monk
         body = response.text
         for secret in (LAT, LNG, "17.98765", "83.12345", "location_source", "location_accuracy", "location_captured"):
             assert secret not in body, f"{label} leaked {secret!r}"
+
+
+def test_public_property_detail_uses_anonymous_allowlist_and_publication_rules(database, monkeypatch):
+    import main
+    import public_properties
+
+    monkeypatch.setattr(public_properties, "get_connection", database)
+    agent = staff(database, "agent")
+    published, draft, submitted, sold, withdrawn, missing = [uuid4() for _ in range(6)]
+    photo, legacy_cover, panorama = [uuid4() for _ in range(3)]
+    with database() as connection:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO public.properties
+                    (id, created_by, title, property_type, status, availability,
+                     address, locality, city, price, bedrooms, area_sqft, facing,
+                     latitude, longitude, project_notes, project_source, amenities)
+                VALUES (%s, %s, 'A public listing', 'flat', %s, %s,
+                        'Private street', 'Madhurawada', 'Visakhapatnam', 6100000, 3,
+                        1050.25, 'northeast', 17.987654, 83.123456,
+                        'Internal project notes', 'owner_reported', ARRAY['garden'])
+                """,
+                [
+                    (published, agent["id"], "approved", "available"),
+                    (draft, agent["id"], "draft", "available"),
+                    (submitted, agent["id"], "submitted", "available"),
+                    (sold, agent["id"], "approved", "sold"),
+                    (withdrawn, agent["id"], "approved", "withdrawn"),
+                ],
+            )
+            cursor.execute(
+                """
+                INSERT INTO public.property_private_details (property_id, owner_email, agent_notes)
+                VALUES (%s, 'private-owner@example.com', 'Internal agent notes')
+                """,
+                (published,),
+            )
+            cursor.executemany(
+                """
+                INSERT INTO public.property_media (id, property_id, kind, room, is_gallery_cover, content)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    (photo, published, "photo", "Living room", True, b"test-photo"),
+                    (legacy_cover, published, "cover", None, False, b"test-cover"),
+                    (panorama, published, "panorama", None, False, b"test-panorama"),
+                ],
+            )
+
+    with TestClient(main.app) as http:
+        response = http.get(f"/properties/{published}")
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == {
+            "id": str(published),
+            "title": "A public listing",
+            "location": "Madhurawada, Visakhapatnam",
+            "price": 6100000,
+            "property_type": "flat",
+            "bedrooms": 3,
+            "area_sqft": 1050.25,
+            "facing": "northeast",
+            "amenities": ["garden"],
+            "amenity_source": "owner_reported",
+            "image": f"/property-media/{photo}",
+            "gallery": [{"id": str(photo), "room": "Living room", "image": f"/property-media/{photo}"}],
+        }
+        for property_id in (draft, submitted, sold, withdrawn, missing):
+            response = http.get(f"/properties/{property_id}")
+            assert response.status_code == 404
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {"detail": "Property not found."}
+        assert http.get("/properties/not-a-uuid").status_code == 404
+
+        with database() as connection:
+            connection.execute("DELETE FROM public.property_media WHERE id = %s", (photo,))
+        fallback = http.get(f"/properties/{published}").json()
+        assert fallback["image"] == f"/property-media/{legacy_cover}"
+        assert fallback["gallery"] == []
+
+
+def test_public_room_tour_is_revoked_when_property_is_withdrawn(database, monkeypatch):
+    import main
+    import property_media
+    import public_properties
+
+    monkeypatch.setattr(property_media, "get_connection", database)
+    monkeypatch.setattr(public_properties, "get_connection", database)
+    agent = staff(database, "agent")
+    property_id, media_id = uuid4(), uuid4()
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Tour release test', 'flat', 'approved', 'available')""",
+            (property_id, agent["id"]),
+        )
+        connection.execute(
+            """INSERT INTO property_media (id, property_id, kind, room, content)
+               VALUES (%s, %s, 'panorama_room', 'Living room', %s)""",
+            (media_id, property_id, b"panorama"),
+        )
+
+    detail = f"/properties/{property_id}"
+    catalogue = f"{detail}/panoramas"
+    image = f"/property-media/{media_id}"
+    viewer = f"{image}/tour"
+    with TestClient(main.app) as http:
+        response = http.get(catalogue)
+        assert response.json() == [{"id": str(media_id), "room": "Living room", "tour": viewer}]
+        assert response.headers["Cache-Control"] == "no-store"
+        assert "pannellum.viewer" in http.get(viewer).text
+        assert http.get(viewer).headers["Cache-Control"] == "no-store"
+        assert http.get(image).content == b"panorama"
+        assert http.get(image).headers["Cache-Control"] == "no-store"
+
+        with database() as connection:
+            connection.execute(
+                "UPDATE properties SET availability = 'withdrawn' WHERE id = %s",
+                (property_id,),
+            )
+
+        response = http.get(catalogue)
+        assert response.status_code == 200
+        assert response.json() == []
+        assert response.headers["Cache-Control"] == "no-store"
+        for path in (detail, viewer, image):
+            response = http.get(path)
+            assert response.status_code == 404
+            assert response.headers["Cache-Control"] == "no-store"
+
+@pytest.fixture
+def sign_enquiry(monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    secret = uuid4().hex + uuid4().hex
+    monkeypatch.setenv("LEIA_ENQUIRY_RELAY_SECRET", secret)
+
+    def sign(property_id, payload, *, source="a" * 64, timestamp=None):
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        prefix = f"v1.{int(time.time()) if timestamp is None else timestamp}.{source}"
+        signed = f"{prefix}.{property_id}.{digest}".encode()
+        signature = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+        return {"content": body, "headers": {"Content-Type": "application/json", "X-LEIA-Enquiry-Relay": f"{prefix}.{signature}"}}
+
+    return sign
+
+
+def test_consultation_persistence_deduplication_and_crm_scope(database, monkeypatch, caplog, sign_enquiry):
+    import auth
+    import main
+    import property_enquiries
+
+    monkeypatch.setattr(auth, "get_connection", database)
+    monkeypatch.setattr(property_enquiries, "get_connection", database)
+    owner, other, admin, customer = [
+        staff(database, role) for role in ("agent", "agent", "admin", "customer")
+    ]
+    listing, draft, sold, unknown = [uuid4() for _ in range(4)]
+    with database() as connection:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO public.properties (id, created_by, title, property_type, status, availability)
+                   VALUES (%s, %s, 'Synthetic enquiry test property', 'flat', %s, %s)""",
+                [(listing, owner["id"], "approved", "available"),
+                 (draft, owner["id"], "draft", "available"),
+                 (sold, owner["id"], "approved", "sold")],
+            )
+
+    payload = {
+        "request_id": str(uuid4()), "customer_name": "Synthetic Browser Contact",
+        "phone": "+1 (202) 555-0147", "email": "contact@example.com",
+        "preferred_contact_time": "Synthetic contact window",
+        "message": "Synthetic enquiry message", "consent": True,
+    }
+
+    def headers(user):
+        return {"Authorization": f"Bearer {create_access_token(user['id'])['access_token']}"}
+
+    with TestClient(main.app) as http:
+        path = f"/properties/{listing}/enquiries"
+        created = http.post(path, **sign_enquiry(listing, payload))
+        assert created.status_code == 204, created.text
+        assert created.content == b""
+        assert created.headers["Cache-Control"] == "no-store"
+
+        retry = http.post(path, **sign_enquiry(listing, {**payload, "phone": "+12025550147"}))
+        duplicate = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4())}))
+        assert retry.status_code == duplicate.status_code == 204
+        assert retry.content == duplicate.content == b""
+        conflict = http.post(path, **sign_enquiry(listing, {**payload, "message": "A changed request"}))
+        assert conflict.status_code == 409
+
+        invalid = http.post(path, **sign_enquiry(listing, {**payload, "phone": "private-invalid-marker", "consent": False}))
+        assert invalid.status_code == 422
+        assert invalid.json() == {"detail": {"fields": ["consent", "phone"]}}
+        assert "private-invalid-marker" not in invalid.text
+        bad_email = http.post(path, **sign_enquiry(listing, {**payload, "email": "private-email-marker"}))
+        assert bad_email.status_code == 422
+        assert bad_email.json() == {"detail": {"fields": ["email"]}}
+        assert "private-email-marker" not in bad_email.text
+        assert http.post(path, **sign_enquiry(listing, {**payload, "website": "filled trap"})).status_code == 422
+        assert http.post(path, **sign_enquiry(listing, {**payload, "message": "x" * 8200})).status_code == 413
+        assert http.post(path, data={"phone": payload["phone"]}).status_code == 415
+
+        for unavailable in (draft, sold, unknown):
+            response = http.post(f"/properties/{unavailable}/enquiries",
+                                 **sign_enquiry(unavailable, {**payload, "request_id": str(uuid4()), "phone": "+12025550148"}))
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Property not found."}
+
+        staff_path = f"/staff/properties/{listing}/enquiries"
+        assert http.get(staff_path).status_code == 401
+        assert http.get(staff_path, headers=headers(customer)).status_code == 403
+        assert http.get(staff_path, headers=headers(other)).status_code == 404
+        for user in (owner, admin):
+            response = http.get(staff_path, headers=headers(user))
+            assert response.status_code == 200, response.text
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json()["next_offset"] is None
+            entries = response.json()["enquiries"]
+            assert len(entries) == 1
+            assert entries[0]["customer_name"] == payload["customer_name"]
+            assert entries[0]["phone"] == "+12025550147"
+            assert entries[0]["email"] == payload["email"]
+            assert entries[0]["preferred_contact_time"] == payload["preferred_contact_time"]
+            assert entries[0]["message"] == payload["message"]
+            assert entries[0]["consented_at"]
+        # A listing reopened for edits (back to draft, or submitted again) keeps its
+        # enquiry history for the owner and admins, and still hides it from others.
+        for status in ("draft", "submitted"):
+            with database() as connection:
+                connection.execute("UPDATE public.properties SET status = %s WHERE id = %s", (status, listing))
+            for user in (owner, admin):
+                reopened = http.get(staff_path, headers=headers(user))
+                assert reopened.status_code == 200, reopened.text
+                assert len(reopened.json()["enquiries"]) == 1
+            assert http.get(staff_path, headers=headers(other)).status_code == 404
+            hidden = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4()), "phone": f"+1202555016{len(status)}"}))
+            assert hidden.status_code == 404  # no new public enquiries while unpublished
+        with database() as connection:
+            connection.execute("UPDATE public.properties SET status = 'approved' WHERE id = %s", (listing,))
+        empty = http.get(f"/staff/properties/{draft}/enquiries", headers=headers(owner))
+        assert empty.json() == {"enquiries": [], "next_offset": None}
+        assert http.get(path).status_code == 405
+
+        for _ in range(6):
+            response = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4()), "phone": "+12025550149"}))
+            assert response.status_code == 204
+        limited = http.post(path, **sign_enquiry(listing, {**payload, "request_id": str(uuid4()), "phone": "+12025550149"}))
+        assert limited.status_code == 429
+        assert int(limited.headers["Retry-After"]) > 0
+
+    with database() as connection:
+        rows = connection.execute(
+            "SELECT phone, consented_at FROM public.property_enquiries WHERE property_id = %s ORDER BY phone",
+            (listing,),
+        ).fetchall()
+    assert [row["phone"] for row in rows] == ["+12025550147", "+12025550149"]
+    assert all(row["consented_at"] for row in rows)
+    for value in (payload["customer_name"], payload["email"], payload["message"], payload["phone"]):
+        assert value not in caplog.text
+
+
+def test_concurrent_consultation_retries_only_create_one_record(database, monkeypatch, sign_enquiry):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import main
+    import property_enquiries
+
+    monkeypatch.setattr(property_enquiries, "get_connection", database)
+    owner = staff(database, "agent")
+    listing = uuid4()
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO public.properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Synthetic concurrent test property', 'flat', 'approved', 'available')""",
+            (listing, owner["id"]),
+        )
+    with TestClient(main.app) as http, ThreadPoolExecutor(max_workers=4) as pool:
+        def submit(_):
+            return http.post(f"/properties/{listing}/enquiries", **sign_enquiry(listing, {
+                "request_id": str(uuid4()), "customer_name": "Synthetic Concurrent Contact",
+                "phone": "+12025550150", "consent": True,
+            })).status_code
+        assert list(pool.map(submit, range(4))) == [204] * 4
+
+    with database() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) AS total FROM public.property_enquiries WHERE property_id = %s",
+            (listing,),
+        ).fetchone()["total"] == 1
+
+
+def test_enquiry_relay_isolates_sources_and_rejects_unsigned_or_tampered_requests(
+    database, monkeypatch, sign_enquiry,
+):
+    import time
+
+    import main
+    import property_enquiries
+
+    monkeypatch.setattr(property_enquiries, "get_connection", database)
+    existing = property_enquiries.check_quota
+
+    def small_source_quota(bucket, identity, count, seconds):
+        existing(bucket, identity, 2 if bucket == "enquiry-source" else count, seconds)
+
+    monkeypatch.setattr(property_enquiries, "check_quota", small_source_quota)
+    owner = staff(database, "agent")
+    listing = uuid4()
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO public.properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Synthetic source-limit property', 'flat', 'approved', 'available')""",
+            (listing, owner["id"]),
+        )
+
+    def payload(i):
+        return {"request_id": str(uuid4()), "customer_name": "Synthetic Quota Contact",
+                "phone": f"+120255501{60 + i}", "consent": True}
+
+    first, second = "b" * 64, "c" * 64
+    with TestClient(main.app) as http:
+        path = f"/properties/{listing}/enquiries"
+        assert http.post(path, json=payload(0), headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 401
+        bad_time = sign_enquiry(listing, payload(0), source=first, timestamp=int(time.time()) - 121)
+        assert http.post(path, **bad_time).status_code == 401
+        assert http.post(path, **sign_enquiry(uuid4(), payload(0), source=first)).status_code == 401
+        tampered = sign_enquiry(listing, payload(0), source=first)
+        tampered["content"] += b" "
+        assert http.post(path, **tampered).status_code == 401
+        forged = sign_enquiry(listing, payload(0), source=first)
+        token = forged["headers"]["X-LEIA-Enquiry-Relay"]
+        forged["headers"]["X-LEIA-Enquiry-Relay"] = token.replace(first, second, 1)
+        assert http.post(path, **forged).status_code == 401
+
+        for i in range(2):
+            assert http.post(path, **sign_enquiry(listing, payload(i), source=first)).status_code == 204
+        limited = http.post(path, **sign_enquiry(listing, payload(2), source=first))
+        assert limited.status_code == 429
+        assert int(limited.headers["Retry-After"]) > 0
+        assert http.post(path, **sign_enquiry(listing, payload(3), source=second)).status_code == 204
+        monkeypatch.delenv("LEIA_ENQUIRY_RELAY_SECRET")
+        assert http.post(path, **sign_enquiry(listing, payload(4), source=second)).status_code == 503

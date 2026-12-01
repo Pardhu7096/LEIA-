@@ -1,6 +1,9 @@
 import re
 from datetime import date
+from typing import Literal
 from uuid import UUID, uuid4
+
+import marketing_jobs
 
 from auth import require_admin, require_staff
 from database import get_connection
@@ -458,6 +461,97 @@ def reopen_listing(
 ):
     response.headers["Cache-Control"] = "no-store"
     return reopen_property(property_id, payload.version, payload.reason, user)
+
+
+class AvailabilityChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=1, le=2147483647)
+    availability: Literal["available", "sold", "withdrawn"]
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def change_availability(property_id, version, target, reason, user):
+    """Admin: mark one listing (one sellable unit) available, sold or withdrawn.
+
+    Allowed on approved listings and drafts, not while a listing awaits review.
+    Under the row lock: version + 1 and an audit row (migration 018). Sold or
+    withdrawn approved listings leave every public surface at once (public
+    queries require availability = 'available') and their pending marketing
+    jobs are cancelled; relisting an approved listing creates a fresh job for
+    the new version. Facts, media and enquiries are untouched. A repeated
+    request for the same version returns the listing instead of failing."""
+    reason = " ".join(reason.split())
+    if len(reason) < 3:
+        raise HTTPException(status_code=422, detail="Give a reason for this availability change.")
+    with get_connection() as connection, connection.cursor() as cursor:
+        row = cursor.execute(
+            "SELECT status, version, availability FROM public.properties WHERE id = %s FOR UPDATE;",
+            (property_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Property not found.")
+        if row["availability"] == target:
+            replay = cursor.execute(
+                """SELECT to_version FROM public.property_lifecycle_events
+                   WHERE property_id = %s AND action = 'availability_changed'
+                     AND from_version = %s AND to_availability = %s;""",
+                (property_id, version, target),
+            ).fetchone()
+            if replay is not None and replay["to_version"] == row["version"]:
+                return read_details(cursor, property_id, user)  # same request again
+            raise HTTPException(status_code=409, detail=f"This listing is already marked {target}.")
+        if row["status"] not in ("approved", "draft"):
+            raise HTTPException(
+                status_code=409,
+                detail="Availability can change on approved listings and drafts, not while a listing awaits review.",
+            )
+        if row["version"] != version:
+            raise HTTPException(status_code=409,
+                                detail="This listing changed. Refresh it and review the current version.")
+        new_version = cursor.execute(
+            """UPDATE public.properties SET availability = %s, version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE id = %s RETURNING version;""", (target, property_id),
+        ).fetchone()["version"]
+        cursor.execute(
+            """INSERT INTO public.property_lifecycle_events
+                   (id, property_id, action, from_status, to_status, from_version, to_version, actor_id,
+                    reason, from_availability, to_availability)
+               VALUES (%s, %s, 'availability_changed', %s, %s, %s, %s, %s, %s, %s, %s);""",
+            (uuid4(), property_id, row["status"], row["status"], version, new_version, user["id"], reason,
+             row["availability"], target),
+        )
+        if row["status"] == "approved" and target != "available":
+            jobs = cursor.execute(
+                """SELECT id FROM public.marketing_jobs WHERE property_id = %s AND status = ANY(%s)
+                   ORDER BY created_at, id;""", (property_id, list(STALE_MARKETING)),
+            ).fetchall()
+            for job in jobs:
+                marketing_transition(cursor, job["id"], "cancelled", actor_id=user["id"],
+                                     reason=f"Listing marked {target}")
+        elif row["status"] == "approved":
+            enqueue_relisted(connection, property_id, user["id"])
+        return read_details(cursor, property_id, user)
+
+
+def enqueue_relisted(connection, property_id, actor_id):
+    """Fresh marketing job for a relisted approved listing. Never blocks the change."""
+    if not marketing_jobs.enabled():
+        return
+    try:
+        with connection.transaction(), connection.cursor() as cursor:  # savepoint
+            marketing_jobs.enqueue(cursor, property_id, actor_id, "Listing relisted as available")
+    except Exception as error:  # noqa: BLE001 - reconcile backfills a missed job
+        marketing_jobs.log.warning("Marketing job not created for relisted property %s (%s); reconcile will retry.",
+                                   property_id, type(error).__name__)
+
+
+@router.post("/{property_id}/availability", response_model=PropertyDetails)
+def update_availability(
+    property_id: UUID, payload: AvailabilityChange, response: Response, user=Depends(require_admin),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return change_availability(property_id, payload.version, payload.availability, payload.reason, user)
 
 
 class ReraVerification(BaseModel):
