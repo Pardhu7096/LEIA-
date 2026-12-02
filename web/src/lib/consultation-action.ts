@@ -1,6 +1,7 @@
 "use server";
 
 import { signEnquiry } from "./enquiry-relay";
+import { previewMode } from "./preview-gate";
 import { requestPublicProperties } from "./properties";
 
 export type ConsultationState = {
@@ -19,6 +20,10 @@ export async function submitConsultation(
   _previous: ConsultationState,
   form: FormData,
 ): Promise<ConsultationState> {
+  // A private preview (or a misconfigured one) never relays enquiries.
+  if (previewMode() !== "off") {
+    return { status: "unavailable", message: "Consultation requests are turned off in this preview." };
+  }
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(propertyId)) {
     return { status: "unavailable", message: "This property is no longer available." };
   }

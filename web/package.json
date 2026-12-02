@@ -11,7 +11,7 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node --test tests/enquiry-relay.test.mjs"
+    "test": "node --test tests/enquiry-relay.test.mjs tests/preview-gate.test.mjs"
   },
   "dependencies": {
     "next": "16.4.6",

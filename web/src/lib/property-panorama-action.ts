@@ -1,5 +1,7 @@
 "use server";
 
+import { headers } from "next/headers";
+import { previewAllows } from "./preview-gate";
 import { isRecord, requestPublicProperties } from "./properties";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -7,6 +9,8 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 type RoomTour = { id: string; room: string; url: string };
 
 export async function loadPropertyRoomTours(propertyId: string): Promise<RoomTour[] | null> {
+  // Server Functions check the preview gate themselves, not only through the proxy.
+  if (!previewAllows((await headers()).get("authorization"))) return null;
   if (typeof propertyId !== "string" || !uuid.test(propertyId)) return [];
 
   try {

@@ -6,6 +6,7 @@ import { PropertyPanorama } from "@/components/property-panorama";
 import { PropertyShare } from "@/components/property-share";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
 import { formatNumber, formatPrice } from "@/lib/property-display";
+import { previewMode } from "@/lib/preview-gate";
 import { amenityLabels, amenitySources, type PublicPropertyDetail } from "@/lib/property-detail";
 
 function PropertyGallery({ property }: { property: PublicPropertyDetail }) {
@@ -57,6 +58,7 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
       : null,
   ].filter((fact) => fact !== null);
   const mapSearch = new URLSearchParams({ api: "1", query: property.location });
+  const consultationsOpen = previewMode() === "off";
 
   return (
     <article className="page-width py-8 sm:py-12">
@@ -91,16 +93,22 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
               ))}
             </dl>
           )}
-          <a href="#consultation" className="primary-action mt-5 w-full">
-            Book a Consultation <span aria-hidden="true">↓</span>
-          </a>
+          {consultationsOpen ? (
+            <a href="#consultation" className="primary-action mt-5 w-full">
+              Book a Consultation <span aria-hidden="true">↓</span>
+            </a>
+          ) : (
+            <p className="mt-5 text-sm text-muted">Consultation requests are turned off in this private preview.</p>
+          )}
         </aside>
 
         <div className="grid min-w-0 gap-6 lg:col-start-1 lg:row-start-1">
           <PropertyGallery property={property} />
           <PropertyPanorama key={property.id} propertyId={property.id} />
 
-          <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />
+          {consultationsOpen && (
+            <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />
+          )}
 
           <section aria-labelledby="amenities-heading" className="state-panel">
             <h2 id="amenities-heading" className="font-display text-3xl tracking-tight">Amenities</h2>
