@@ -25,6 +25,7 @@ jobs:
       LEIA_HTTP_PORT: '18080'
       LEIA_HTTPS_PORT: '18443'
       LEIA_CADDYFILE: ./benchmark.Caddyfile
+      COMPOSE_FILE: compose.yaml:benchmark.override.yaml
     defaults:
       run:
         working-directory: deploy/lightsail
@@ -34,13 +35,13 @@ jobs:
       - name: Build and start isolated containers
         run: |
           docker compose config --quiet
-          docker compose -f compose.yaml -f benchmark.override.yaml build api web
-          docker compose -f compose.yaml -f benchmark.override.yaml up -d --wait db
+          docker compose build api web
+          docker compose up -d --wait db
           docker compose exec -T db psql -U postgres -d leia -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE leia_app LOGIN PASSWORD 'synthetic-ci-runtime';"
           docker compose run --rm migrate
           docker compose run --rm -T -e LEIA_SYNTHETIC_CI=1 --entrypoint python migrate - < seed_benchmark.py
-          docker compose -f compose.yaml -f benchmark.override.yaml up -d
+          docker compose up -d
       - name: Encrypt a pre-deletion synthetic backup
         run: |
           if ! command -v age >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y age; fi
@@ -63,10 +64,13 @@ jobs:
               | docker compose run --rm -T --entrypoint python \
                 -e DATABASE_URL=postgresql://postgres:synthetic-ci-owner@db/leia_restore migrate -m replay_customer_deletions
           done
-          test "$(docker compose exec -T db psql -X -At -U postgres -d leia_restore \
-            -c \"SELECT count(*) FROM public.users WHERE email = 'retire@example.com'\")" = 0
-          test "$(docker compose exec -T db psql -X -At -U postgres -d leia_restore \
-            -c 'SELECT count(*) FROM public.properties')" = 24
+          counts=$(docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 -U postgres -d leia_restore <<'SQL'
+          SELECT (SELECT count(*) FROM public.users WHERE email = 'retire@example.com'),
+                 (SELECT count(*) FROM public.properties);
+          SQL
+          )
+          test "$counts" = '0|24'
+          echo 'Restored database verified: erased customer absent, all 24 listings preserved'
       - name: Upload synthetic workload evidence
         if: always()
         uses: actions/upload-artifact@v4
