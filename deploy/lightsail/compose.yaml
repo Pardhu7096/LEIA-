@@ -94,6 +94,7 @@ networks:
     ipam:
       config:
         - subnet: 172.29.48.0/24
+          ip_range: 172.29.48.128/25
   datastore:
     internal: true
 

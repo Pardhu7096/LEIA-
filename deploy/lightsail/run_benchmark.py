@@ -54,6 +54,8 @@ token = json.loads(status(API + "/auth/native/login", 200, body={
     "email": "benchmark@example.com", "password": "synthetic-ci-password",
 }))["access_token"]
 status(API + "/auth/me", 200, token=token)
+conversations = [json.loads(status(API + "/conversations", 201, body={}, token=token))["id"]
+                 for _ in range(8)]
 
 samples = defaultdict(list)
 errors = []
@@ -68,6 +70,15 @@ def request(index):
     kind, url = routes[index % len(routes)]
     started = time.monotonic()
     try:
+        if index % 40 == 0:
+            kind = "chat"
+            result = json.loads(status(API + "/chat", 200, token=token, body={
+                "message": "Show me 3 bhk flats in Madhurawada under 60 lakh",
+                "conversation_id": conversations[index // 40],
+            }))
+            if not result.get("properties"):
+                raise RuntimeError("Deterministic search did not return the synthetic listings")
+            return kind, 1000 * (time.monotonic() - started), None
         body = status(url, 200)
         if kind == "media" and len(body) < 500_000:
             raise RuntimeError("Panorama body is unexpectedly small")
@@ -78,19 +89,21 @@ def request(index):
         return kind, 0, str(error)
 
 
+offset = 0
 for rate, seconds in ((5, 25), (12, 15)):
     with ThreadPoolExecutor(max_workers=12) as pool:
         pending = []
         started = time.monotonic()
         for index in range(rate * seconds):
             time.sleep(max(0, started + index / rate - time.monotonic()))
-            pending.append(pool.submit(request, index))
+            pending.append(pool.submit(request, offset + index))
         for completed in pending:
             kind, elapsed, error = completed.result()
             if error:
                 errors.append(error)
             else:
                 samples[kind].append(elapsed)
+    offset += rate * seconds
 
 limits = {"edge": 96, "web": 448, "api": 512, "db": 384}
 memory = {}
@@ -103,7 +116,7 @@ for service, limit in limits.items():
 percentiles = {route: round(sorted(times)[math.ceil(.95 * len(times)) - 1], 1) for route, times in samples.items()}
 print(json.dumps({"requests": sum(map(len, samples.values())), "errors": len(errors), "p95_ms": percentiles,
                   "container_memory": memory, "first_errors": errors[:5]}, indent=2))
-if errors or len(percentiles) != 4 or max(percentiles.values()) > 1500 or any(
+if errors or len(percentiles) != 5 or max(percentiles.values()) > 1500 or any(
     item["oom_kills"] or item["peak_mib"] > item["limit_mib"] * .9 for item in memory.values()
 ):
     raise SystemExit("Candidate failed the pilot benchmark limits")
