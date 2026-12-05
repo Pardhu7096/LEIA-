@@ -1,7 +1,7 @@
 name: CRM checks
 on:
   push:
-    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', '.github/workflows/crm-checks.yml']
+    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', 'deploy/lightsail/**', '.github/workflows/crm-checks.yml', '.github/workflows/lightsail-checks.yml']
   pull_request:
     paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', '.github/workflows/crm-checks.yml']
 permissions:

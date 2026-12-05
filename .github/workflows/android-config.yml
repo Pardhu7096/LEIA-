@@ -10,11 +10,6 @@ on:
       - ".github/workflows/android-config.yml"
   push:
     branches: [staging/render-leia, main, 'release/rc-*']
-    paths:
-      - "agent-app/**"
-      - "frontend/**"
-      - "scripts/android/**"
-      - ".gitignore"
 
 permissions:
   contents: read

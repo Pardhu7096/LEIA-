@@ -28,6 +28,7 @@ jobs:
     defaults:
       run:
         working-directory: deploy/lightsail
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Build and start isolated containers
@@ -38,7 +39,7 @@ jobs:
           docker compose exec -T db psql -U postgres -d leia -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE leia_app LOGIN PASSWORD 'synthetic-ci-runtime';"
           docker compose run --rm migrate
-          docker compose run --rm -e LEIA_SYNTHETIC_CI=1 --entrypoint python migrate - < seed_benchmark.py
+          docker compose run --rm -T -e LEIA_SYNTHETIC_CI=1 --entrypoint python migrate - < seed_benchmark.py
           docker compose -f compose.yaml -f benchmark.override.yaml up -d
       - name: Encrypt a pre-deletion synthetic backup
         run: |

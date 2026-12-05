@@ -6,8 +6,8 @@ from random import Random
 from uuid import UUID
 
 from PIL import Image
+from pwdlib import PasswordHash
 
-from auth import password_hasher
 from database import get_connection
 
 
@@ -21,6 +21,7 @@ def image(width, height, seed):
 
 photo = image(640, 480, 29)
 panorama = image(1600, 800, 53)
+synthetic_hash = PasswordHash.recommended().hash("synthetic-ci-password")
 
 with get_connection() as db:
     if (os.getenv("LEIA_SYNTHETIC_CI") != "1"
@@ -30,7 +31,7 @@ with get_connection() as db:
         raise RuntimeError("Benchmark database must be empty")
     for index, email, role in ((1, "agent", "agent"), (2, "benchmark", "customer"), (3, "retire", "customer")):
         db.execute("INSERT INTO public.users (id, name, email, password_hash, role) VALUES (%s,%s,%s,%s,%s)",
-                   (UUID(int=index), "Synthetic CI", f"{email}@example.com", password_hasher.hash("synthetic-ci-password"), role))
+                   (UUID(int=index), "Synthetic CI", f"{email}@example.com", synthetic_hash, role))
     for index in range(24):
         listing = UUID(int=100 + index)
         db.execute("""INSERT INTO public.properties
