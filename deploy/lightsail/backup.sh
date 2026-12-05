@@ -33,7 +33,7 @@ fi
 
 journal="$work/deletions-$stamp.jsonl.age"
 db psql -X -v ON_ERROR_STOP=1 -At -U postgres -d leia -c \
-  "SELECT row_to_json(entry) FROM (SELECT receipt_hash, account_id, completed_at FROM public.customer_deletion_audit WHERE completed_at > CURRENT_TIMESTAMP - INTERVAL '30 days' ORDER BY completed_at, receipt_hash) entry" \
+  "SELECT row_to_json(entry) FROM (SELECT receipt_hash, account_id, completed_at FROM public.customer_deletion_audit WHERE completed_at > CURRENT_TIMESTAMP - INTERVAL '15 days' ORDER BY completed_at, receipt_hash) entry" \
   | age -r "$LEIA_BACKUP_RECIPIENT" -o "$journal"
 upload "$journal" "deletions/$(basename "$journal")"
 
