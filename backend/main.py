@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from auth import get_current_user, router as auth_router
+from account_deletion import router as account_deletion_router
 from crm import builder_key, builders_router, router as crm_router
 import database
 from database import get_connection
@@ -73,6 +74,7 @@ async def pool_exhausted(_request, _error):
     return JSONResponse({"detail": "LEIA is busy right now. Please try again in a moment."},
                         status_code=503, headers={"Retry-After": "2"})
 app.include_router(auth_router)
+app.include_router(account_deletion_router)
 app.include_router(native_sessions_router)
 app.include_router(crm_router)
 app.include_router(builders_router)

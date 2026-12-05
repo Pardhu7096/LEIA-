@@ -1,0 +1,23 @@
+{
+	email {$LEIA_TLS_EMAIL}
+}
+
+{$LEIA_WEB_HOST} {
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy web:3000
+}
+
+{$LEIA_API_HOST} {
+	@studio path /studio /studio/* /studio-assets/* /studio-files /studio-files/* /staff/marketing /staff/marketing/*
+	respond @studio 404
+	@deletion path /auth/account-deletion
+	request_body @deletion {
+		max_size 4KB
+	}
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy api:8000 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}

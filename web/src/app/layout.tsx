@@ -34,6 +34,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <div className="page-width flex flex-wrap items-center justify-between gap-x-8 gap-y-2 py-6 text-sm text-muted">
             <span className="font-semibold tracking-[0.24em] text-brand">LEIA</span>
             <span>Properties in Visakhapatnam</span>
+            <Link href="/account-deletion" className="underline underline-offset-4">Delete your LEIA account</Link>
           </div>
         </footer>
       </body>

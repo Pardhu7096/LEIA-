@@ -73,7 +73,13 @@ export async function requestPublicProperties(
     throw new Error("Invalid properties API origin");
   }
 
-  const url = new URL(origin);
+  const internal = process.env.LEIA_INTERNAL_API_ORIGIN;
+  if (internal && internal !== "http://api:8000") {
+    throw new Error("Invalid internal API origin");
+  }
+  // Keep public media URLs on the approved HTTPS origin, even when server
+  // requests to FastAPI use the private Compose network.
+  const url = new URL(internal || origin);
   url.pathname = path;
   if (query) url.search = query.toString();
   const response = await fetch(url, {

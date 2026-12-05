@@ -46,6 +46,9 @@ ALLOWED_ORIGINS = {
     "http://localhost:8083",
     "http://127.0.0.1:8083",    
 }
+_configured_origins = os.getenv("LEIA_AUTH_ORIGINS")
+if _configured_origins is not None:
+    ALLOWED_ORIGINS = {origin.strip() for origin in _configured_origins.split(",") if origin.strip()}
 
 DUMMY_HASH = password_hasher.hash("unused-dummy-password")
 
@@ -222,7 +225,7 @@ def start_session(
     with get_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT id, password_hash, role FROM users WHERE email = %s;",
+                "SELECT id, password_hash, role FROM users WHERE email = %s AND account_deleted_at IS NULL;",
                 (email,),
             )
 
@@ -251,6 +254,7 @@ def start_session(
 
     with get_connection() as connection:
         with connection.cursor() as cursor:
+            insert_login_session(cursor, user, session_token_hash(refresh_token, staff), expires_at)
             previous_token = http_request.cookies.get(
                 STAFF_COOKIE_NAME if staff else COOKIE_NAME
             )
@@ -266,17 +270,22 @@ def start_session(
                     (session_token_hash(previous_token, staff),),
                 )
 
-            cursor.execute(
-                """
-                INSERT INTO auth_sessions
-                    (user_id, refresh_token_hash, expires_at)
-                VALUES (%s, %s, %s);
-                """,
-                (user["id"], session_token_hash(refresh_token, staff), expires_at),
-            )
-
     set_refresh_cookie(response, refresh_token, expires_at, staff=staff)
     return tokens
+
+
+def insert_login_session(cursor, user, refresh_hash, expires_at):
+    # Erasure takes the same lock. The insert then sees the current account
+    # without giving the runtime role UPDATE privileges on user records.
+    cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('leia-account:' || %s::text, 0))", (user["id"],))
+    cursor.execute(
+        """INSERT INTO auth_sessions (user_id, refresh_token_hash, expires_at)
+           SELECT id, %s, %s FROM users
+           WHERE id = %s AND password_hash = %s AND role = %s AND account_deleted_at IS NULL""",
+        (refresh_hash, expires_at, user["id"], user["password_hash"], user["role"]),
+    )
+    if cursor.rowcount == 0:
+        raise HTTPException(401, "Incorrect email or password.")
 
 
 @router.post("/refresh", response_model=TokenResponse)
@@ -447,7 +456,7 @@ def get_current_user(
                 """
                 SELECT id, name, email, role, created_at
                 FROM users
-                WHERE id = %s;
+                WHERE id = %s AND account_deleted_at IS NULL;
                 """,
                 (user_id,),
             )

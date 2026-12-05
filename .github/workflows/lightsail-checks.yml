@@ -1,0 +1,80 @@
+name: Lightsail candidate checks
+on:
+  push:
+    branches: ['release/rc-*']
+    paths: ['deploy/lightsail/**', 'backend/**', 'web/**', 'agent-app/**', '.dockerignore', '.github/workflows/lightsail-checks.yml']
+permissions:
+  contents: read
+jobs:
+  synthetic-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LEIA_RELEASE_SHA: ${{ github.sha }}
+      LEIA_WEB_HOST: localhost
+      LEIA_API_HOST: 127.0.0.1
+      LEIA_API_ORIGIN: http://127.0.0.1:18080
+      LEIA_TLS_EMAIL: tls@example.com
+      LEIA_PRIVACY_CONTACT: privacy@example.com
+      LEIA_JWT_SECRET: synthetic-ci-only-jwt-not-a-real-credential
+      LEIA_POSTGRES_PASSWORD: synthetic-ci-owner
+      LEIA_OWNER_DATABASE_URL: postgresql://postgres:synthetic-ci-owner@db/leia
+      LEIA_RUNTIME_DATABASE_URL: postgresql://leia_app:synthetic-ci-runtime@db/leia
+      LEIA_COOKIE_SECURE: 'false'
+      LEIA_BIND_ADDRESS: 127.0.0.1
+      LEIA_HTTP_PORT: '18080'
+      LEIA_HTTPS_PORT: '18443'
+      LEIA_CADDYFILE: ./benchmark.Caddyfile
+    defaults:
+      run:
+        working-directory: deploy/lightsail
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start isolated containers
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yaml -f benchmark.override.yaml build api web
+          docker compose -f compose.yaml -f benchmark.override.yaml up -d --wait db
+          docker compose exec -T db psql -U postgres -d leia -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE leia_app LOGIN PASSWORD 'synthetic-ci-runtime';"
+          docker compose run --rm migrate
+          docker compose run --rm -e LEIA_SYNTHETIC_CI=1 --entrypoint python migrate - < seed_benchmark.py
+          docker compose -f compose.yaml -f benchmark.override.yaml up -d
+      - name: Encrypt a pre-deletion synthetic backup
+        run: |
+          if ! command -v age >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y age; fi
+          age-keygen -o "$RUNNER_TEMP/ci-age-key"
+          docker compose exec -T db pg_dump -U postgres -d leia -Fc \
+            | age -r "$(age-keygen -y "$RUNNER_TEMP/ci-age-key")" -o "$RUNNER_TEMP/ci-leia.dump.age"
+      - name: Verify pilot capacity and account deletion using synthetic data
+        run: python run_benchmark.py docker compose | tee benchmark-results.txt
+      - name: Restore offline and replay deletions twice
+        run: |
+          docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d leia \
+            -c 'CREATE DATABASE leia_restore;'
+          age -d -i "$RUNNER_TEMP/ci-age-key" "$RUNNER_TEMP/ci-leia.dump.age" \
+            | docker compose exec -T db pg_restore --exit-on-error -U postgres -d leia_restore
+          docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 -U postgres -d leia \
+            -c 'SELECT row_to_json(entry) FROM public.customer_deletion_audit entry' \
+            | age -r "$(age-keygen -y "$RUNNER_TEMP/ci-age-key")" -o "$RUNNER_TEMP/ci-deletions.age"
+          for attempt in 1 2; do
+            age -d -i "$RUNNER_TEMP/ci-age-key" "$RUNNER_TEMP/ci-deletions.age" \
+              | docker compose run --rm -T --entrypoint python \
+                -e DATABASE_URL=postgresql://postgres:synthetic-ci-owner@db/leia_restore migrate -m replay_customer_deletions
+          done
+          test "$(docker compose exec -T db psql -X -At -U postgres -d leia_restore \
+            -c \"SELECT count(*) FROM public.users WHERE email = 'retire@example.com'\")" = 0
+          test "$(docker compose exec -T db psql -X -At -U postgres -d leia_restore \
+            -c 'SELECT count(*) FROM public.properties')" = 24
+      - name: Upload synthetic workload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightsail-synthetic-results
+          path: deploy/lightsail/benchmark-results.txt
+      - name: Inspect failures
+        if: failure()
+        run: docker compose logs --no-color --tail=60
+      - name: Remove ephemeral stack
+        if: always()
+        run: docker compose down --volumes

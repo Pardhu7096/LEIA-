@@ -33,6 +33,7 @@ type AuthContextValue = {
   notice: string | null;
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  deleteAccount: (email: string, password: string, requestId: string) => Promise<void>;
   authFetch: (path: string, options?: RequestInit) => Promise<Response>;
   retryRestore: () => void;
   continueToSignIn: () => void;
@@ -218,6 +219,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  async function deleteAccount(email: string, password: string, requestId: string) {
+    let response: Response;
+    try {
+      response = await fetch(`${API_URL}/auth/account-deletion`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password, request_id: requestId, confirmed: true }),
+      });
+    } catch {
+      throw new Error("Could not confirm deletion. Try again on this screen.");
+    }
+    if (response.status !== 204) {
+      if (response.status === 429) throw new Error("Too many attempts. Wait before trying again.");
+      throw new Error(await errorDetail(response, "Could not confirm deletion. Try again on this screen."));
+    }
+    sessionVersion.current += 1;
+    setRestoreError(null);
+    setNotice("Your LEIA account has been deleted.");
+    setToken(null);
+    await nativeSession?.clearAfterAccountDeletion();
+  }
+
   async function authFetch(
     path: string,
     options: RequestInit = {},
@@ -304,6 +328,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         notice,
         login,
         logout,
+        deleteAccount,
         authFetch,
         retryRestore,
         continueToSignIn,

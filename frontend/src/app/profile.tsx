@@ -1,3 +1,4 @@
+import { randomUUID } from "expo-crypto";
 import { router } from "expo-router";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
@@ -6,6 +7,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 
@@ -18,13 +20,19 @@ type Profile = {
 };
 
 export default function ProfileScreen() {
-  const { authFetch, logout } = useAuth();
+  const { authFetch, logout, deleteAccount } = useAuth();
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState("");
   const signOutInProgress = useRef(false);
+  const deletionInProgress = useRef(false);
+  const deletionReceipt = useRef<string | null>(null);
+  const [showDeletion, setShowDeletion] = useState(false);
+  const [password, setPassword] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const [deletionError, setDeletionError] = useState("");
 
   const loadProfile = useEffectEvent(async (signal: AbortSignal) => {
     const response = await authFetch("/auth/me", { signal });
@@ -50,7 +58,7 @@ export default function ProfileScreen() {
   }, [attempt]);
 
   async function signOut() {
-    if (signOutInProgress.current) return;
+    if (signOutInProgress.current || deletionInProgress.current) return;
 
     signOutInProgress.current = true;
     setSigningOut(true);
@@ -65,6 +73,23 @@ export default function ProfileScreen() {
     }
   }
 
+  async function confirmDeletion() {
+    if (!profile || !password || deletionInProgress.current || signOutInProgress.current) return;
+    deletionInProgress.current = true;
+    setDeleting(true);
+    setDeletionError("");
+    try {
+      deletionReceipt.current ??= randomUUID();
+      await deleteAccount(profile.email, password, deletionReceipt.current);
+    } catch (error) {
+      setDeletionError(error instanceof Error ? error.message : "Could not confirm deletion. Try again.");
+    } finally {
+      setPassword("");
+      deletionInProgress.current = false;
+      setDeleting(false);
+    }
+  }
+
   return (
     <ScrollView
       style={chatStyles.screen}
@@ -74,7 +99,7 @@ export default function ProfileScreen() {
         <Pressable
           onPress={() => (router.canGoBack() ? router.back() : router.replace("/"))}
           accessibilityRole="button"
-          disabled={signingOut}
+          disabled={signingOut || deleting}
           style={[chatStyles.newSearchButton, styles.backButton]}
         >
           <Text style={chatStyles.newSearchText}>Back to search</Text>
@@ -98,7 +123,7 @@ export default function ProfileScreen() {
                 setAttempt((value) => value + 1);
               }}
               accessibilityRole="button"
-              disabled={signingOut}
+              disabled={signingOut || deleting}
               style={[chatStyles.newSearchButton, styles.backButton]}
             >
               <Text style={chatStyles.newSearchText}>Try again</Text>
@@ -122,12 +147,52 @@ export default function ProfileScreen() {
             {signingOut ? "Signing out…" : "Sign out"}
           </Text>
         </Pressable>
+        {profile && showDeletion ? (
+          <View style={styles.details}>
+            <Text accessibilityRole="header" style={styles.label}>Delete your LEIA account</Text>
+            <Text style={styles.value}>This permanently deletes your account and saved conversations and signs you out on every device.</Text>
+            <TextInput
+              accessibilityLabel="Current password"
+              placeholder="Current password"
+              autoComplete="current-password"
+              editable={!deleting}
+              secureTextEntry
+              maxLength={128}
+              value={password}
+              onChangeText={setPassword}
+              style={styles.deletionInput}
+            />
+            {deletionError ? <Text accessibilityRole="alert" style={styles.error}>{deletionError}</Text> : null}
+            <Pressable accessibilityRole="button" onPress={confirmDeletion} disabled={deleting || !password}
+              style={[styles.signOutButton, (deleting || !password) && chatStyles.buttonDisabled]}>
+              <Text style={styles.signOutText}>{deleting ? "Deleting account…" : "Permanently delete account"}</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" disabled={deleting} onPress={() => {
+              setShowDeletion(false);
+              setPassword("");
+              setDeletionError("");
+            }}>
+              <Text style={styles.value}>Cancel</Text>
+            </Pressable>
+          </View>
+        ) : profile ? (
+          <Pressable accessibilityRole="button" onPress={() => setShowDeletion(true)} disabled={signingOut}>
+            <Text style={styles.error}>Delete account</Text>
+          </Pressable>
+        ) : null}
       </View>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
+  deletionInput: {
+    borderWidth: 1,
+    borderColor: "#b8b8b8",
+    borderRadius: 8,
+    color: "#1f2937",
+    padding: 12,
+  },
   content: {
     flexGrow: 1,
     justifyContent: "center",

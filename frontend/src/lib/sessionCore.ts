@@ -335,7 +335,18 @@ export function createNativeSession(deps: NativeSessionDeps) {
     }
   }
 
-  return { login, refresh, logout };
+  async function clearAfterAccountDeletion() {
+    closing = true;
+    generation += 1;
+    try {
+      await inFlight?.catch(() => undefined);
+      await forget();
+    } finally {
+      closing = false;
+    }
+  }
+
+  return { login, refresh, logout, clearAfterAccountDeletion };
 }
 
 export type NativeSession = ReturnType<typeof createNativeSession>;

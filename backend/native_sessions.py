@@ -42,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from auth import (
     DUMMY_HASH,
+    insert_login_session,
     JWT_SECRET,
     SESSION_SECONDS,
     LoginRequest,
@@ -134,7 +135,7 @@ def native_login(payload: LoginRequest, response: Response):
     with get_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT id, password_hash, role FROM users WHERE email = %s;",
+                "SELECT id, password_hash, role FROM users WHERE email = %s AND account_deleted_at IS NULL;",
                 (email,),
             )
             user = cursor.fetchone()
@@ -154,14 +155,7 @@ def native_login(payload: LoginRequest, response: Response):
 
     with get_connection() as connection:
         with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO auth_sessions
-                    (user_id, refresh_token_hash, expires_at)
-                VALUES (%s, %s, %s);
-                """,
-                (user["id"], native_hash(refresh_token), expires_at),
-            )
+            insert_login_session(cursor, user, native_hash(refresh_token), expires_at)
 
     return token_payload(user["id"], refresh_token, expires_at)
 

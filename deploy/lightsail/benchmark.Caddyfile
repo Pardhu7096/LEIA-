@@ -1,0 +1,9 @@
+http://localhost {
+	reverse_proxy web:3000
+}
+
+http://127.0.0.1 {
+	@studio path /studio /studio/* /studio-files /studio-files/* /staff/marketing /staff/marketing/*
+	respond @studio 404
+	reverse_proxy api:8000
+}

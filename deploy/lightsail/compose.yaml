@@ -1,0 +1,103 @@
+services:
+  edge:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      LEIA_WEB_HOST: ${LEIA_WEB_HOST:?Set the web hostname}
+      LEIA_API_HOST: ${LEIA_API_HOST:?Set the API hostname}
+      LEIA_TLS_EMAIL: ${LEIA_TLS_EMAIL:?Set the TLS operator email}
+      GOMEMLIMIT: 64MiB
+    ports:
+      - "${LEIA_BIND_ADDRESS:-0.0.0.0}:${LEIA_HTTP_PORT:-80}:80"
+      - "${LEIA_BIND_ADDRESS:-0.0.0.0}:${LEIA_HTTPS_PORT:-443}:443"
+    volumes:
+      - ${LEIA_CADDYFILE:-./Caddyfile}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 96m
+    networks:
+      ingress:
+        ipv4_address: 172.29.48.2
+    depends_on: [api, web]
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/lightsail/web.Dockerfile
+    image: leia-web:${LEIA_RELEASE_SHA:?Set the exact candidate SHA}
+    restart: unless-stopped
+    environment:
+      LEIA_API_ORIGIN: ${LEIA_API_ORIGIN:?Set the public API origin}
+      LEIA_INTERNAL_API_ORIGIN: http://api:8000
+      LEIA_PRIVACY_CONTACT: ${LEIA_PRIVACY_CONTACT:?Set a monitored privacy email}
+      NODE_OPTIONS: --max-old-space-size=320
+    mem_limit: 448m
+    networks: [ingress]
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/lightsail/api.Dockerfile
+      args:
+        EXPO_PUBLIC_API_URL: ${LEIA_API_ORIGIN:?Set the public API origin}
+    image: leia-api:${LEIA_RELEASE_SHA:?Set the exact candidate SHA}
+    restart: unless-stopped
+    command: [uvicorn, 'main:app', '--host', '0.0.0.0', '--port', '8000', '--workers', '1', '--proxy-headers', '--forwarded-allow-ips', '172.29.48.2', '--no-access-log']
+    environment:
+      DATABASE_URL: ${LEIA_RUNTIME_DATABASE_URL:?Set the runtime DB URL}
+      JWT_SECRET: ${LEIA_JWT_SECRET:?Set a random JWT secret}
+      COOKIE_SECURE: ${LEIA_COOKIE_SECURE:-true}
+      LEIA_AUTH_ORIGINS: ${LEIA_API_ORIGIN:?Set the public API origin}
+      LEIA_DB_POOL_MAX_SIZE: '5'
+      LEIA_AI_ENABLED: 'false'
+      GROQ_API_KEY: disabled-by-launch-configuration
+      STUDIO_ENVIRONMENT: production
+      STUDIO_ALLOW_PAID: '0'
+      MARKETING_JOBS_ENABLED: 'false'
+    mem_limit: 512m
+    networks: [ingress, datastore]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    command: [postgres, '-c', 'shared_buffers=64MB', '-c', 'max_connections=20', '-c', 'work_mem=2MB', '-c', 'maintenance_work_mem=32MB', '-c', 'log_statement=none', '-c', 'log_parameter_max_length_on_error=0']
+    environment:
+      POSTGRES_DB: leia
+      POSTGRES_PASSWORD: ${LEIA_POSTGRES_PASSWORD:?Set the DB owner password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    mem_limit: 384m
+    shm_size: 96m
+    networks: [datastore]
+    healthcheck:
+      test: [CMD, pg_isready, '-U', postgres, '-d', leia]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    profiles: [ops]
+    image: leia-api:${LEIA_RELEASE_SHA:?Set the exact candidate SHA}
+    entrypoint: [python, '-m', migrate_crm]
+    environment:
+      DATABASE_URL: ${LEIA_OWNER_DATABASE_URL:?Set the owner DB URL}
+    networks: [datastore]
+    depends_on:
+      db:
+        condition: service_healthy
+
+networks:
+  ingress:
+    ipam:
+      config:
+        - subnet: 172.29.48.0/24
+  datastore:
+    internal: true
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:

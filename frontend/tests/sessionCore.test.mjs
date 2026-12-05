@@ -366,6 +366,29 @@ test("sendWithRetry aborts a hung request at the timeout", async () => {
   assert.equal(aborted, 2);
 });
 
+test("confirmed account deletion clears storage without restoring an in-flight token", async () => {
+  const server = fakeServer();
+  const { session, storage } = setup(server);
+  await session.login("a@example.com", "right-password");
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const realFetch = server.fetch;
+  server.fetch = async (url, init) => {
+    if (url.endsWith("/auth/native/refresh")) await gate;
+    return realFetch(url, init);
+  };
+  const refreshing = session.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  const clearing = session.clearAfterAccountDeletion();
+  release();
+
+  assert.deepEqual(await refreshing, { kind: "signed_out" });
+  await clearing;
+  assert.equal(storage.value, null);
+  assert.equal(server.calls.some(({ path }) => path === "/auth/native/logout"), false);
+});
+
 test("status classification", () => {
   assert.equal(classifyStatus(200), "ok");
   assert.equal(classifyStatus(401), "invalid");

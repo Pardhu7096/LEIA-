@@ -82,6 +82,7 @@ class FakeCursor:
     def __init__(self, db):
         self.db = db
         self.result = None
+        self.rowcount = -1
 
     def __enter__(self):
         return self
@@ -105,8 +106,14 @@ class FakeCursor:
             self.result = self.db.users.get(params[0])
         elif q.startswith("SELECT role FROM users WHERE id"):
             self.result = self.db.users.get(params[0])
+        elif q.startswith("SELECT pg_advisory_xact_lock"):
+            pass
         elif q.startswith("INSERT INTO auth_sessions"):
-            user_id, token_hash, expires_at = params
+            token_hash, expires_at, user_id, expected_hash, role = params
+            user = self.db.users.get(user_id)
+            self.rowcount = int(bool(user and user["password_hash"] == expected_hash and user["role"] == role))
+            if self.rowcount == 0:
+                return self
             self.db.sessions.append({
                 "id": uuid4(),
                 "user_id": user_id,

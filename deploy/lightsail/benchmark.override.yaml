@@ -1,0 +1,9 @@
+services:
+  edge:
+    cpuset: "0,1"
+  web:
+    cpuset: "0,1"
+  api:
+    cpuset: "0,1"
+  db:
+    cpuset: "0,1"
