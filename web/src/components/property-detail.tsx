@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import Image from "next/image";
 import Link from "next/link";
 import { ConsultationForm } from "@/components/consultation-form";
+import { publicConsultationsEnabled } from "@/lib/consultations";
 import { PropertyPanorama } from "@/components/property-panorama";
 import { PropertyShare } from "@/components/property-share";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
@@ -45,6 +46,7 @@ function PropertyGallery({ property }: { property: PublicPropertyDetail }) {
 }
 
 export function PropertyDetail({ property }: { property: PublicPropertyDetail }) {
+  const consultationsEnabled = publicConsultationsEnabled();
   const facts = [
     property.bedrooms !== null && property.property_type !== "plot"
       ? { label: "Bedrooms", value: formatNumber(property.bedrooms) }
@@ -91,16 +93,20 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
               ))}
             </dl>
           )}
-          <a href="#consultation" className="primary-action mt-5 w-full">
-            Book a Consultation <span aria-hidden="true">↓</span>
-          </a>
+          {consultationsEnabled && (
+            <a href="#consultation" className="primary-action mt-5 w-full">
+              Book a Consultation <span aria-hidden="true">↓</span>
+            </a>
+          )}
         </aside>
 
         <div className="grid min-w-0 gap-6 lg:col-start-1 lg:row-start-1">
           <PropertyGallery property={property} />
           <PropertyPanorama key={property.id} propertyId={property.id} />
 
-          <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />
+          {consultationsEnabled && (
+            <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />
+          )}
 
           <section aria-labelledby="amenities-heading" className="state-panel">
             <h2 id="amenities-heading" className="font-display text-3xl tracking-tight">Amenities</h2>

@@ -5,5 +5,14 @@ services:
     cpuset: "0,1"
   api:
     cpuset: "0,1"
+    environment:
+      LEIA_SYNTHETIC_CI: '1'
+      LEIA_DELETION_TEST_ENDPOINT: http://ledger:8000
+      AWS_ACCESS_KEY_ID: synthetic
+      AWS_SECRET_ACCESS_KEY: synthetic
+  ledger:
+    image: amazon/dynamodb-local:2.6.1
+    command: '-jar DynamoDBLocal.jar -inMemory -sharedDb'
+    networks: [datastore]
   db:
     cpuset: "0,1"

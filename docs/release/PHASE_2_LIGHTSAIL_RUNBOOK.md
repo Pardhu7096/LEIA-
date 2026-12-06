@@ -1,5 +1,7 @@
 # LEIA Lightsail production preparation
 
+For the final candidate, follow the [Phase 3 owner runbook](./PHASE_3_OWNER_RELEASE_RUNBOOK.md) and the [final deletion recovery procedure](./FINAL_DELETION_RECOVERY.md). The periodic deletion journal instructions below document the Phase 2 baseline.
+
 This runbook requires owner approval before provisioning, applying production migrations, deploying, restoring over live data, or releasing traffic. The GitHub workflow uses only disposable containers and synthetic data. It has no deployment step.
 
 ## Budget and capacity

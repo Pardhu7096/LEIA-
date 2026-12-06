@@ -2151,6 +2151,7 @@ def sign_enquiry(monkeypatch):
     import time
 
     secret = uuid4().hex + uuid4().hex
+    monkeypatch.setenv("LEIA_PUBLIC_CONSULTATIONS_ENABLED", "true")
     monkeypatch.setenv("LEIA_ENQUIRY_RELAY_SECRET", secret)
 
     def sign(property_id, payload, *, source="a" * 64, timestamp=None):

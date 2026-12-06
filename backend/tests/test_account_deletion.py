@@ -13,6 +13,8 @@ import account_deletion
 import auth
 import native_sessions
 import rate_limits
+from deletion_ledger import GENESIS, local_checkpoint
+from test_deletion_ledger import journal  # noqa: F401
 
 
 PASSWORD = "synthetic-account-password"
@@ -164,3 +166,27 @@ def test_wrong_password_is_rate_limited_and_leaves_account_active(deletion_api):
     assert result.status_code == 429 and int(result.headers["retry-after"]) > 0
     with connect() as conn:
         assert conn.execute("SELECT 1 FROM users WHERE id = %s", (account["id"],)).fetchone()
+
+
+def test_api_durability_failure_and_retry(deletion_api, monkeypatch, journal):
+    client, connect = deletion_api
+    ledger, transport = journal
+    monkeypatch.setenv("LEIA_DELETION_LEDGER_REQUIRED", "true")
+    monkeypatch.setattr(account_deletion, "configured_ledger", lambda: ledger)
+    user = new_account(connect)
+    payload = request_for(user)
+    transport.failure = "before"
+    assert delete(client, payload).status_code == 503
+    assert ledger.head() == GENESIS
+    transport.failure = "after"
+    assert delete(client, payload).status_code == 503
+    assert ledger.head()[0] == 1
+    with connect() as conn:
+        assert local_checkpoint(conn) == GENESIS
+        assert conn.execute("SELECT 1 FROM users WHERE id = %s", (user["id"],)).fetchone()
+    transport.failure = None
+    assert delete(client, payload).status_code == 204
+    assert delete(client, payload).status_code == 204
+    with connect() as conn:
+        assert local_checkpoint(conn) == ledger.head()
+        assert not conn.execute("SELECT 1 FROM users WHERE id = %s", (user["id"],)).fetchone()

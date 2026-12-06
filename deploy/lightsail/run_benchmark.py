@@ -50,6 +50,11 @@ assert b"Delete your LEIA Customer account" in status(WEB + "/account-deletion",
 status(API + "/agent/", 200)
 status(API + "/studio/", 404)
 status(API + "/staff/marketing/jobs", 404)
+listing = UUID(int=100)
+status(API + f"/properties/{listing}/enquiries", 503, body={})
+detail = status(WEB + f"/properties/{listing}", 200)
+assert b"Synthetic listing" in detail
+assert b"Book a Consultation" not in detail and b'id="consultation"' not in detail
 token = json.loads(status(API + "/auth/native/login", 200, body={
     "email": "benchmark@example.com", "password": "synthetic-ci-password",
 }))["access_token"]

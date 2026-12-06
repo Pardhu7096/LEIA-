@@ -30,6 +30,7 @@ services:
       LEIA_API_ORIGIN: ${LEIA_API_ORIGIN:?Set the public API origin}
       LEIA_INTERNAL_API_ORIGIN: http://api:8000
       LEIA_PRIVACY_CONTACT: ${LEIA_PRIVACY_CONTACT:?Set a monitored privacy email}
+      LEIA_PUBLIC_CONSULTATIONS_ENABLED: 'false'
       NODE_OPTIONS: --max-old-space-size=320
     mem_limit: 448m
     networks: [ingress]
@@ -54,6 +55,17 @@ services:
       STUDIO_ENVIRONMENT: production
       STUDIO_ALLOW_PAID: '0'
       MARKETING_JOBS_ENABLED: 'false'
+      LEIA_PUBLIC_CONSULTATIONS_ENABLED: 'false'
+      LEIA_DELETION_LEDGER_REQUIRED: 'true'
+      LEIA_DELETION_LEDGER_TABLE: ${LEIA_DELETION_LEDGER_TABLE:?Set the authoritative deletion ledger table}
+      LEIA_DELETION_LEDGER_TABLE_ID: ${LEIA_DELETION_LEDGER_TABLE_ID:?Set its AWS table ID}
+      LEIA_DELETION_LEDGER_REGION: ${LEIA_DELETION_LEDGER_REGION:?Set the deletion ledger AWS region}
+      LEIA_DELETION_LEDGER_STREAM: ${LEIA_DELETION_LEDGER_STREAM:?Set the approved deletion ledger stream UUID}
+      LEIA_DELETION_LEDGER_KEY: ${LEIA_DELETION_LEDGER_KEY:?Set the deletion ledger signing secret}
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/ledger-credentials
+      AWS_EC2_METADATA_DISABLED: 'true'
+    volumes:
+      - ${LEIA_LEDGER_CREDENTIALS_FILE:?Set the restricted ledger credential file}:/run/secrets/ledger-credentials:ro
     mem_limit: 512m
     networks: [ingress, datastore]
     depends_on:

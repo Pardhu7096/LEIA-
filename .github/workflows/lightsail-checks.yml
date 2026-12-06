@@ -21,6 +21,12 @@ jobs:
       LEIA_OWNER_DATABASE_URL: postgresql://postgres:synthetic-ci-owner@db/leia
       LEIA_RUNTIME_DATABASE_URL: postgresql://leia_app:synthetic-ci-runtime@db/leia
       LEIA_COOKIE_SECURE: 'false'
+      LEIA_DELETION_LEDGER_TABLE: leia-synthetic-deletions
+      LEIA_DELETION_LEDGER_TABLE_ID: 0cf959db-96e8-4f8b-9e9e-6492c6f5f8c6
+      LEIA_DELETION_LEDGER_REGION: ap-south-1
+      LEIA_DELETION_LEDGER_STREAM: 98b862bc-ba4b-4990-887e-ae703f45a037
+      LEIA_DELETION_LEDGER_KEY: '3232323232323232323232323232323232323232323232323232323232323232'
+      LEIA_LEDGER_CREDENTIALS_FILE: /dev/null
       LEIA_BIND_ADDRESS: 127.0.0.1
       LEIA_HTTP_PORT: '18080'
       LEIA_HTTPS_PORT: '18443'
@@ -36,11 +42,12 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose build api web
-          docker compose up -d --wait db
+          docker compose up -d --wait db ledger
           docker compose exec -T db psql -U postgres -d leia -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE leia_app LOGIN PASSWORD 'synthetic-ci-runtime';"
           docker compose run --rm migrate
           docker compose run --rm -T -e LEIA_SYNTHETIC_CI=1 --entrypoint python migrate - < seed_benchmark.py
+          docker compose run --rm -T --entrypoint python api - < seed_deletion_ledger.py
           docker compose up -d
       - name: Encrypt a pre-deletion synthetic backup
         run: |
@@ -50,27 +57,89 @@ jobs:
             | age -r "$(age-keygen -y "$RUNNER_TEMP/ci-age-key")" -o "$RUNNER_TEMP/ci-leia.dump.age"
       - name: Verify pilot capacity and account deletion using synthetic data
         run: python run_benchmark.py docker compose | tee benchmark-results.txt
+      - name: Verify consultation controls at desktop and mobile widths
+        run: |
+          for size in 1440,900 390,844; do
+            google-chrome --headless --no-sandbox --disable-dev-shm-usage --window-size="$size" \
+              --dump-dom http://localhost:18080/properties/00000000-0000-0000-0000-000000000064 > "$RUNNER_TEMP/consultation-$size.html"
+            grep -q 'Synthetic listing' "$RUNNER_TEMP/consultation-$size.html"
+            if grep -Eq 'Book a Consultation|id="consultation"' "$RUNNER_TEMP/consultation-$size.html"; then exit 1; fi
+          done
+      - name: Kill a deletion process after durable write and before database commit
+        run: |
+          set +e
+          docker compose run --rm -T --entrypoint python api - <<'PY'
+          import os
+          from uuid import uuid4
+          import account_deletion as deletion
+
+          assert os.environ['LEIA_SYNTHETIC_CI'] == '1'
+          deletion.advance = lambda *_: os._exit(86)
+          deletion.delete_verified_customer(deletion.DeletionRequest(
+              email='interrupted@example.com', password='synthetic-ci-password',
+              request_id=uuid4(), confirmed=True), 'synthetic-test')
+          PY
+          exit_code=$?
+          set -e
+          test "$exit_code" = 86
+          test "$(docker compose exec -T db psql -X -At -U postgres -d leia -c "SELECT count(*) FROM public.users WHERE email='interrupted@example.com'")" = 1
+          docker compose stop api
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://localhost:18080/properties)" = 502
       - name: Restore offline and replay deletions twice
         run: |
           docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d leia \
             -c 'CREATE DATABASE leia_restore;'
           age -d -i "$RUNNER_TEMP/ci-age-key" "$RUNNER_TEMP/ci-leia.dump.age" \
             | docker compose exec -T db pg_restore --exit-on-error -U postgres -d leia_restore
-          docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 -U postgres -d leia \
-            -c 'SELECT row_to_json(entry) FROM public.customer_deletion_audit entry' \
-            | age -r "$(age-keygen -y "$RUNNER_TEMP/ci-age-key")" -o "$RUNNER_TEMP/ci-deletions.age"
+          restore_url=postgresql://postgres:synthetic-ci-owner@db/leia_restore
+          # The older database must be refused before replay.
+          if docker compose run --rm -T --entrypoint python -e DATABASE_URL="$restore_url" api \
+             -c 'from main import verify_release_checkpoint; verify_release_checkpoint()' > "$RUNNER_TEMP/gate.log" 2>&1; then exit 1; fi
+          grep -q 'Deletion recovery must complete' "$RUNNER_TEMP/gate.log"
+          docker compose run --rm -T --entrypoint python -e DATABASE_URL="$restore_url" api - <<'PY'
+          from database import get_connection
+          from deletion_ledger import GENESIS, configured_ledger, local_checkpoint
+          import replay_customer_deletions as recovery
+
+          class InterruptedRecovery(Exception):
+              pass
+
+          def interrupt_after_change(connection, event):
+              advance(connection, event)
+              raise InterruptedRecovery
+
+          advance = recovery.advance
+          recovery.advance = interrupt_after_change
+          try:
+              with get_connection() as connection:
+                  recovery.replay(connection, configured_ledger())
+          except InterruptedRecovery:
+              pass
+          else:
+              raise AssertionError('Expected simulated interruption')
+          with get_connection() as connection:
+              assert local_checkpoint(connection) == GENESIS
+              assert connection.execute("SELECT 1 FROM public.users WHERE email = 'retire@example.com'").fetchone()
+          print('Interrupted recovery left the checkpoint and account unchanged')
+          PY
           for attempt in 1 2; do
-            age -d -i "$RUNNER_TEMP/ci-age-key" "$RUNNER_TEMP/ci-deletions.age" \
-              | docker compose run --rm -T --entrypoint python \
-                -e DATABASE_URL=postgresql://postgres:synthetic-ci-owner@db/leia_restore migrate -m replay_customer_deletions
+            docker compose run --rm -T --entrypoint python -e DATABASE_URL="$restore_url" api \
+              -m replay_customer_deletions replay | tee "$RUNNER_TEMP/replay-$attempt.log"
           done
+          grep -q 'Reconciled 2 authenticated' "$RUNNER_TEMP/replay-1.log"
+          grep -q 'Reconciled 0 authenticated' "$RUNNER_TEMP/replay-2.log"
+          docker compose run --rm -T --entrypoint python -e DATABASE_URL="$restore_url" api \
+            -c 'from main import verify_release_checkpoint; verify_release_checkpoint()'
           counts=$(docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 -U postgres -d leia_restore <<'SQL'
-          SELECT (SELECT count(*) FROM public.users WHERE email = 'retire@example.com'),
-                 (SELECT count(*) FROM public.properties);
+          SELECT (SELECT count(*) FROM public.users WHERE email IN ('retire@example.com', 'interrupted@example.com')),
+                 (SELECT count(*) FROM public.properties),
+                 (SELECT count(*) FROM public.properties AS p JOIN public.users AS u ON u.id = p.created_by
+                    WHERE p.id = '00000000-0000-0000-0000-000000000064' AND u.account_deleted_at IS NOT NULL
+                      AND u.name = 'Deleted customer' AND u.password_hash = '');
           SQL
           )
-          test "$counts" = '0|24'
-          echo 'Restored database verified: erased customer absent, all 24 listings preserved'
+          test "$counts" = '0|24|1'
+          echo 'Restored database verified: erased identity unavailable, all 24 listings and legitimate attribution preserved'
       - name: Upload synthetic workload evidence
         if: always()
         uses: actions/upload-artifact@v4

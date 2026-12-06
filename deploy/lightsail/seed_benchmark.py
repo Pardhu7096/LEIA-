@@ -29,7 +29,8 @@ with get_connection() as db:
         raise RuntimeError("Unexpected benchmark database")
     if db.execute("SELECT 1 FROM public.users LIMIT 1").fetchone():
         raise RuntimeError("Benchmark database must be empty")
-    for index, email, role in ((1, "agent", "agent"), (2, "benchmark", "customer"), (3, "retire", "customer")):
+    for index, email, role in ((1, "agent", "agent"), (2, "benchmark", "customer"), (3, "retire", "customer"),
+                               (4, "interrupted", "customer")):
         db.execute("INSERT INTO public.users (id, name, email, password_hash, role) VALUES (%s,%s,%s,%s,%s)",
                    (UUID(int=index), "Synthetic CI", f"{email}@example.com", synthetic_hash, role))
     for index in range(24):
@@ -37,7 +38,7 @@ with get_connection() as db:
         db.execute("""INSERT INTO public.properties
             (id, created_by, title, property_type, locality, city, price, bedrooms, area_sqft, status, availability)
             VALUES (%s,%s,%s,'flat','Madhurawada','Visakhapatnam',5500000,3,1500,'approved','available')""",
-                   (listing, UUID(int=1), f"Synthetic listing {index + 1}"))
+                   (listing, UUID(int=3 if index == 0 else 1), f"Synthetic listing {index + 1}"))
         for item, kind, room, cover, content in ((0, "photo", "Hall", True, photo),
                 (1, "photo", "Kitchen", False, photo), (2, "photo", "Bedroom", False, photo),
                 (3, "panorama", None, False, panorama)):

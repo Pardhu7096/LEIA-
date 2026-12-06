@@ -194,6 +194,8 @@ def persist_enquiry(property_id: UUID, enquiry: ConsultationRequest):
     }}},
 )
 async def submit_enquiry(property_id: UUID, request: Request):
+    if os.getenv("LEIA_PUBLIC_CONSULTATIONS_ENABLED") != "true":
+        raise fail(503, "Enquiries are temporarily unavailable.")
     body = await read_enquiry_body(request)
     source = relay_source(request, property_id, body)
     await run_in_threadpool(check_quota, "enquiry-source", source, 60, 60)

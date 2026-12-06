@@ -1,4 +1,7 @@
 http://localhost {
+	forward_auth api:8000 {
+		uri /internal/release-ready
+	}
 	reverse_proxy web:3000
 }
 

@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from auth import COOKIE_NAME, COOKIE_SECURE, DUMMY_HASH, JWT_SECRET, LoginRequest, check_origin, password_hasher
 from database import get_connection
+from deletion_ledger import LedgerError, advance, configured_ledger, local_checkpoint, required
 from rate_limits import consume
 
 
@@ -58,17 +59,23 @@ def delete_verified_customer(body, address):
             verification_slots.release()
         if account and password_ok and account["role"] == "customer":
             with get_connection() as connection:
+                checkpoint = local_checkpoint(connection) if required() else None
                 completed = connection.execute(
                     "SELECT public.erase_customer_account(%s, %s, %s) AS completed",
                     (account["id"], account["password_hash"], receipt),
                 ).fetchone()["completed"]
+                if completed and checkpoint is not None:
+                    # The SQL changes and checkpoint are still uncommitted. An off-site failure
+                    # rolls them back. A crash after the off-site commit leaves a recoverable intent.
+                    event = configured_ledger().record(checkpoint, account["id"], receipt)
+                    advance(connection, event)
             if completed:
                 return
 
         if receipt_exists(receipt):
             return
         raise HTTPException(401, "Could not verify this customer account. Check your email and password.")
-    except Error:
+    except (Error, LedgerError):
         # A database error can include bound values in its diagnostics. The
         # response and application logs must never include those details.
         raise HTTPException(503, "Deletion is temporarily unavailable. Try again.") from None

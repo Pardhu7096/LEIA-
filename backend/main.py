@@ -28,6 +28,7 @@ from account_deletion import router as account_deletion_router
 from crm import builder_key, builders_router, router as crm_router
 import database
 from database import get_connection
+from deletion_ledger import configured_ledger, local_checkpoint, required
 from marketing_jobs import router as marketing_router
 from native_sessions import router as native_sessions_router
 import ai_guard
@@ -54,11 +55,19 @@ client = Groq(
     max_retries=0,
 )
 
+def verify_release_checkpoint():
+    with get_connection() as connection:
+        if local_checkpoint(connection) != configured_ledger().head():
+            raise RuntimeError("Deletion recovery must complete before starting the API")
+
+
 @asynccontextmanager
 async def lifespan(_app):
     # One pool per process: opened at startup (without blocking on the database), closed at shutdown.
     await run_in_threadpool(database.open_pool)
     try:
+        if required():
+            await run_in_threadpool(verify_release_checkpoint)
         yield
     finally:
         await run_in_threadpool(database.close_pool)
@@ -66,6 +75,11 @@ async def lifespan(_app):
 
 app = FastAPI(lifespan=lifespan)
 install_request_ids(app)
+
+
+@app.get("/internal/release-ready", include_in_schema=False, status_code=204)
+def release_ready():
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @app.exception_handler(database.PoolTimeout)
