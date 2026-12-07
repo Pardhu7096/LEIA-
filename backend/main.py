@@ -40,6 +40,7 @@ from studio_inputs import router as studio_inputs_router
 from studio_review import files_router as studio_files_router, router as studio_review_router
 from nearby_places import Category, router as nearby_router, shortest_nearby_walk
 from property_enquiries import router as enquiries_router
+from owner_os_summary import router as owner_os_router
 from property_media import router as media_router
 from public_properties import router as public_property_router
 
@@ -96,6 +97,7 @@ app.include_router(media_router)
 app.include_router(nearby_router)
 app.include_router(public_property_router)
 app.include_router(enquiries_router)
+app.include_router(owner_os_router)
 app.include_router(marketing_router)
 app.include_router(studio_inputs_router)
 app.include_router(studio_review_router)
