@@ -411,3 +411,35 @@ def test_database_outage_and_recovery(live, monkeypatch):
     assert live.http.get(PATH, headers=auth_header()).status_code == 503
     monkeypatch.setattr(owner_os_summary, "get_connection", live.db.connect)
     assert live.http.get(PATH, headers=auth_header()).status_code == 200
+
+
+# ---- Shared Owner OS contract ------------------------------------------------------------------
+# contracts/owner-os-summary-v1.schema.json and contracts/schema_check.py are byte-identical copies of
+# the Owner OS repository's contracts/owner-os-summary/v1/leia.schema.json and contracts/schema_check.py
+# (Owner OS verifies the copies). Owner OS tests its adapter against the same schema, so renaming,
+# retyping or adding a field on either side fails a test.
+CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
+sys.path.insert(0, str(CONTRACTS))
+import schema_check  # noqa: E402
+
+CONTRACT = schema_check.load(CONTRACTS / "owner-os-summary-v1.schema.json")
+
+
+def test_contract_route_output_conforms_without_a_database(client, configured):
+    body = client.get(PATH, headers=auth_header()).json()
+    assert body["data_environment"] == "synthetic"
+    assert schema_check.errors(CONTRACT, body) == []
+
+
+def test_contract_checker_rejects_renamed_retyped_and_personal_fields():
+    assert schema_check.errors(CONTRACT, FAKE_SUMMARY) == []
+    for bad in ({**FAKE_SUMMARY, "properties": {"total_count": 5}},
+                {**FAKE_SUMMARY, "enquiries": {"today_total": "1"}},
+                {**FAKE_SUMMARY, "phone": "+910000000000"},
+                {**FAKE_SUMMARY, "data_environment": "prod"}):
+        assert schema_check.errors(CONTRACT, bad)
+
+
+def test_contract_real_database_response_conforms(live):
+    body = live.http.get(PATH, headers=auth_header()).json()
+    assert schema_check.errors(CONTRACT, body) == []
