@@ -3,6 +3,9 @@ on:
   push:
     branches: ['release/rc-*']
     paths: ['deploy/lightsail/**', 'backend/**', 'web/**', 'agent-app/**', '.dockerignore', '.github/workflows/lightsail-checks.yml']
+  pull_request:
+    branches: ['release/rc-*']
+    paths: ['deploy/lightsail/**', 'backend/**', 'web/**', 'agent-app/**', '.dockerignore', '.github/workflows/lightsail-checks.yml']
 permissions:
   contents: read
 jobs:
