@@ -18,6 +18,17 @@ This procedure replaces the Phase 2 periodic deletion journal instructions. Prov
 4. Keep ingress held while revoking restored sessions and rotating the JWT secret. Promote the reconciled database only with owner approval. If `leia_restore` is renamed to `leia` for the approved Compose stack, keep the old cluster fenced. Startup requires the authenticated off-host checkpoint to match the promoted local checkpoint. Caddy gates the website on API readiness. Verify outside the host that a stale restored DB, unavailable ledger or stopped API prevents public site traffic. Verify public and API HTTPS once the owner approves reopening.
 5. If the last good dump predates retained coverage, or if the table identity, HMAC key, or acknowledged record set cannot be recovered, keep the environment offline. A verified empty stream is valid only for the one-time initialized release with the matching zero checkpoint. Restoring the old code or editing a counter to bypass readiness is outside this recovery procedure.
 
+## Nightly encrypted database backups
+
+Schedule `backup.sh full` once nightly. In the restricted scheduler environment, set `COMPOSE_PROJECT_NAME=leia`, the absolute `LEIA_BACKUP_ENV_FILE`, `LEIA_BACKUP_RECIPIENT`, `LEIA_BACKUP_REMOTE` and the protected `RCLONE_CONFIG`. The host holds the public age recipient. Keep the decryption identity under separate recovery custody. Use `flock` and alert on a missed, failed or stale full backup. For example, after loading that environment, run the following with the approved absolute script path.
+
+```bash
+: "${LEIA_BACKUP_SCRIPT:?Set the absolute path to the approved backup.sh}"
+flock -w 60 /run/lock/leia-backup.lock bash "$LEIA_BACKUP_SCRIPT" full
+```
+
+The script encrypts the full dump and checks the remote bytes after upload. Configure provider-enforced protection for the database prefix, verify the approved 14-day expiration schedule, and keep a trusted archive digest under separate access. Rehearse key recovery and archive authentication with synthetic data before accepting real accounts. After a successful upload, the job purges local deletion audit rows aged at least 29 days. The original DynamoDB ledger independently records each verified deletion and uses a 35-day event TTL with asynchronous removal. Monitor ledger write and readiness failures separately from backup age. [Object retention](https://developers.cloudflare.com/r2/buckets/bucket-locks/) · [DynamoDB TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html)
+
 ## Independent security review
 
 - Authorization stays ahead of the durable write. The caller must confirm the request and pass current Customer password verification. PostgreSQL rechecks the exact credential and role under lock. The SQL deletion and local checkpoint roll back if the off-host transaction fails or its result is uncertain. A successfully written off-host intent survives VM loss even when the local transaction was interrupted. Only a committed local deletion with the corresponding durable step earns the initial `204`.
