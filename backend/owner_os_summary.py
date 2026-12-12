@@ -148,7 +148,8 @@ class SummaryUnavailable(Exception):
 
 
 SUMMARY_SQL = """
-    SELECT (now() AT TIME ZONE %(tz)s)::date AS business_date,
+    SELECT now() AS generated_at,
+           (now() AT TIME ZONE %(tz)s)::date AS business_date,
            count(*) AS total,
            count(*) FILTER (WHERE status = 'approved') AS approved,
            count(*) FILTER (WHERE status = 'approved' AND availability = 'available') AS approved_available
@@ -162,6 +163,13 @@ ENQUIRIES_SQL = """
     WHERE created_at >= (%(day)s::date)::timestamp AT TIME ZONE %(tz)s
       AND created_at < ((%(day)s::date) + 1)::timestamp AT TIME ZONE %(tz)s
 """
+
+
+def _generated_at(props) -> datetime:
+    value = props.get("generated_at") if hasattr(props, "get") else None
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
 
 
 def read_summary() -> dict:
@@ -189,7 +197,9 @@ def read_summary() -> dict:
     summary = {
         "contract_version": CONTRACT_VERSION,
         "system_id": "leia",
-        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        # The same instant as business_date (now() is fixed for the transaction), so the two can never
+        # straddle midnight; Owner OS v1.0 rejects a business_date that is not generated_at's local day.
+        "generated_at": _generated_at(props).isoformat().replace("+00:00", "Z"),
         "business_date": props["business_date"].isoformat(),
         "timezone": BUSINESS_TIMEZONE,
         "health": {"status": "healthy" if enquiries is not None else "degraded",

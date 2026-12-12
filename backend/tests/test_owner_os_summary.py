@@ -343,6 +343,28 @@ def test_counts_from_a_synthetic_database(live):
     assert body["system_id"] == "leia" and body["timezone"] == "Asia/Kolkata"
 
 
+def test_business_date_is_the_local_day_of_generated_at(live):
+    """Owner OS v1.0 rejects a summary whose business_date is not generated_at's Asia/Kolkata day, so both
+    come from one database instant and can never straddle midnight."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    body = live.http.get(PATH, headers=auth_header()).json()
+    generated = datetime.fromisoformat(body["generated_at"].replace("Z", "+00:00"))
+    assert generated.tzinfo is not None
+    assert body["business_date"] == generated.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+
+
+def test_generated_at_falls_back_to_the_clock_without_a_database_value():
+    from datetime import datetime, timezone
+
+    import owner_os_summary
+
+    fixed = datetime(2026, 12, 11, 18, 29, 59, tzinfo=timezone.utc)
+    assert owner_os_summary._generated_at({"generated_at": fixed}) == fixed
+    assert owner_os_summary._generated_at({}).tzinfo is not None
+
+
 def test_counts_match_leias_own_published_rule(live):
     with live.db.connect() as connection:
         published = connection.execute(
