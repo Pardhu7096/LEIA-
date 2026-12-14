@@ -8,7 +8,10 @@
 	forward_auth api:8000 {
 		uri /internal/release-ready
 	}
-	reverse_proxy web:3000
+	reverse_proxy web:3000 {
+		# The website enquiry relay trusts only this value (LEIA_ENQUIRY_INGRESS=caddy).
+		header_up X-LEIA-Client-IP {remote_host}
+	}
 }
 
 {$LEIA_API_HOST} {
