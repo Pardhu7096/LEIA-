@@ -219,18 +219,19 @@ def room_order(item):
 
 
 @router.get("/properties/{property_id}/panoramas")
-def public_room_panoramas(property_id: UUID, response: Response):
+def public_room_panoramas(property_id: UUID, response: Response, include_whole_home: bool = False):
     response.headers.update(NO_CACHE)
     with get_connection() as connection:
         photos = connection.execute(
-            """SELECT m.id, m.room FROM public.property_media AS m
+            """SELECT m.id, m.kind,
+                      CASE WHEN m.kind = 'panorama' THEN 'Whole Home' ELSE m.room END AS room
+               FROM public.property_media AS m
                JOIN public.properties AS p ON p.id = m.property_id
                WHERE p.id = %s AND p.status = 'approved' AND p.availability = 'available'
-                 AND m.kind = 'panorama_room'
-               ORDER BY m.room, m.id;""",
-            (property_id,),
+                 AND (m.kind = 'panorama_room' OR (%s AND m.kind = 'panorama'));""",
+            (property_id, include_whole_home),
         ).fetchall()
-    photos.sort(key=room_order)
+    photos.sort(key=lambda item: (item["kind"] != "panorama", room_order(item)))
     return [{"id": item["id"], "room": item["room"], "tour": f"/property-media/{item['id']}/tour"} for item in photos]
 
 

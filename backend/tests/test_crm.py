@@ -2143,6 +2143,63 @@ def test_public_room_tour_is_revoked_when_property_is_withdrawn(database, monkey
             assert response.status_code == 404
             assert response.headers["Cache-Control"] == "no-store"
 
+
+@pytest.mark.parametrize("include_home,rooms", [
+    pytest.param(True, (), id="whole-home-only"),
+    pytest.param(False, ("Bedroom 10", "Bedroom 2"), id="room-only"),
+    pytest.param(True, ("Bedroom 10", "Bedroom 2"), id="mixed"),
+])
+def test_public_tour_catalogue_for_website(database, monkeypatch, include_home, rooms):
+    import property_media
+
+    monkeypatch.setattr(property_media, "get_connection", database)
+    app = FastAPI()
+    app.include_router(property_media.router)
+    agent = staff(database, "agent")
+    property_id = uuid4()
+    media = {room: uuid4() for room in rooms}
+    with database() as connection:
+        connection.execute(
+            """INSERT INTO properties (id, created_by, title, property_type, status, availability)
+               VALUES (%s, %s, 'Website panorama test', 'flat', 'approved', 'available')""",
+            (property_id, agent["id"]),
+        )
+        for room, media_id in media.items():
+            connection.execute(
+                """INSERT INTO property_media (id, property_id, kind, room, content)
+                   VALUES (%s, %s, 'panorama_room', %s, %s)""",
+                (media_id, property_id, room, b"synthetic panorama"),
+            )
+        if include_home:
+            media["Whole Home"] = uuid4()
+            connection.execute(
+                """INSERT INTO property_media (id, property_id, kind, content)
+                   VALUES (%s, %s, 'panorama', %s)""",
+                (media["Whole Home"], property_id, b"synthetic panorama"),
+            )
+
+    def entry(label):
+        return {"id": str(media[label]), "room": label, "tour": f"/property-media/{media[label]}/tour"}
+
+    room_entries = [entry(room) for room in reversed(rooms)]
+    expected = ([entry("Whole Home")] if include_home else []) + room_entries
+    path = f"/properties/{property_id}/panoramas"
+    with TestClient(app) as http:
+        # Existing native clients still request only rooms and add Whole Home separately.
+        assert http.get(path).json() == room_entries
+        response = http.get(path, params={"include_whole_home": "true"})
+        assert response.json() == expected
+        assert response.headers["Cache-Control"] == "no-store"
+        for tour in expected:
+            assert "pannellum.viewer" in http.get(tour["tour"]).text
+
+        with database() as connection:
+            connection.execute("UPDATE properties SET availability = 'withdrawn' WHERE id = %s", (property_id,))
+        assert http.get(path, params={"include_whole_home": "true"}).json() == []
+        for tour in expected:
+            assert http.get(tour["tour"]).status_code == 404
+
+
 @pytest.fixture
 def sign_enquiry(monkeypatch):
     import hashlib

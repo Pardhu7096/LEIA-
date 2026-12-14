@@ -15,7 +15,7 @@ export default function AccountDeletionPage() {
       <h1 className="text-3xl font-semibold">Delete your LEIA Customer account</h1>
       <p>Confirm your identity with your LEIA email and password. Deletion signs you out on every device and removes your sign-in details and saved conversations.</p>
       <DeletionForm />
-      <p className="text-sm text-muted">LEIA retains a restricted deletion record to prevent account recovery from backups. Deletion records expire after 30 days and encrypted backups are scheduled to expire after 14 days. Historical business records may keep a de-identified reference where required.</p>
+      <p className="text-sm text-muted">LEIA keeps a restricted record to prevent deleted accounts from being restored from backups. The server schedules local deletion records for removal after 29 days. Off-site deletion records become eligible for automatic removal after 35 days and may remain for several more days while removal is processed. Encrypted backups are scheduled to expire after 14 days. Historical business records may keep a de-identified reference where required.</p>
       {hasContact && <p className="text-sm text-muted">If you cannot sign in, or need to remove separately submitted property enquiries, <a className="underline" href={`mailto:${contact}`}>contact LEIA privacy support</a>. Never send your password by email.</p>}
     </section>
   );
