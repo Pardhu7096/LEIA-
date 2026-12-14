@@ -2,7 +2,9 @@ http://localhost {
 	forward_auth api:8000 {
 		uri /internal/release-ready
 	}
-	reverse_proxy web:3000
+	reverse_proxy web:3000 {
+		header_up X-LEIA-Client-IP {remote_host}
+	}
 }
 
 http://127.0.0.1 {

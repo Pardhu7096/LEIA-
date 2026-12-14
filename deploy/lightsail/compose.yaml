@@ -30,7 +30,11 @@ services:
       LEIA_API_ORIGIN: ${LEIA_API_ORIGIN:?Set the public API origin}
       LEIA_INTERNAL_API_ORIGIN: http://api:8000
       LEIA_PRIVACY_CONTACT: ${LEIA_PRIVACY_CONTACT:?Set a monitored privacy email}
-      LEIA_PUBLIC_CONSULTATIONS_ENABLED: 'false'
+      # Website consultations stay held unless the owner sets both values in the env file.
+      LEIA_PUBLIC_CONSULTATIONS_ENABLED: ${LEIA_PUBLIC_CONSULTATIONS_ENABLED:-false}
+      LEIA_ENQUIRY_RELAY_SECRET: ${LEIA_ENQUIRY_RELAY_SECRET:-}
+      LEIA_ENQUIRY_INGRESS: caddy
+      LEIA_PUBLIC_CONTACT_PHONE: ${LEIA_PUBLIC_CONTACT_PHONE:-}
       NODE_OPTIONS: --max-old-space-size=320
     mem_limit: 448m
     networks: [ingress]
@@ -55,7 +59,11 @@ services:
       STUDIO_ENVIRONMENT: production
       STUDIO_ALLOW_PAID: '0'
       MARKETING_JOBS_ENABLED: 'false'
-      LEIA_PUBLIC_CONSULTATIONS_ENABLED: 'false'
+      LEIA_PUBLIC_CONSULTATIONS_ENABLED: ${LEIA_PUBLIC_CONSULTATIONS_ENABLED:-false}
+      LEIA_ENQUIRY_RELAY_SECRET: ${LEIA_ENQUIRY_RELAY_SECRET:-}
+      # Owner OS read-only summary: unset hashes keep the endpoint disabled (503).
+      OWNER_OS_TOKEN_SHA256: ${OWNER_OS_TOKEN_SHA256:-}
+      OWNER_OS_DATA_ENVIRONMENT: ${OWNER_OS_DATA_ENVIRONMENT:-}
       LEIA_DELETION_LEDGER_REQUIRED: 'true'
       LEIA_DELETION_LEDGER_TABLE: ${LEIA_DELETION_LEDGER_TABLE:?Set the authoritative deletion ledger table}
       LEIA_DELETION_LEDGER_TABLE_ID: ${LEIA_DELETION_LEDGER_TABLE_ID:?Set its AWS table ID}

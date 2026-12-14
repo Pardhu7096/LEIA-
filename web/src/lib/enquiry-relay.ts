@@ -15,6 +15,10 @@ export async function signEnquiry(propertyId: string, body: string) {
   if (process.env.VERCEL === "1") {
     // Direct Vercel ingress sets this header and strips client-provided forwarding values.
     address = incoming.get("x-vercel-forwarded-for")?.trim() ?? "";
+  } else if (process.env.LEIA_ENQUIRY_INGRESS === "caddy") {
+    // Lightsail: only Caddy can reach the web container, and its Caddyfile
+    // replaces this header with the TCP peer address on every request.
+    address = incoming.get("x-leia-client-ip")?.trim() ?? "";
   } else {
     if (process.env.LEIA_ENQUIRY_LOCAL_PREVIEW !== "1") throw new Error("No trusted enquiry ingress");
     const api = new URL(process.env.LEIA_API_ORIGIN ?? "");

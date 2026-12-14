@@ -71,6 +71,19 @@ test("unsupported ingress, missing managed address, and short keys fail closed",
   await assert.rejects(signer({ VERCEL: "1", LEIA_ENQUIRY_RELAY_SECRET: "short" }, {})(propertyId, body), /not configured/);
 });
 
+test("the Caddy ingress mode uses only the proxy-set client address", async () => {
+  const caddy = { LEIA_ENQUIRY_INGRESS: "caddy" };
+  const token = await signer(caddy, {
+    "x-leia-client-ip": "192.0.2.7", "x-forwarded-for": "203.0.113.10", "x-vercel-forwarded-for": "203.0.113.11",
+  })(propertyId, body);
+  assert.equal(token.split(".")[2], createHmac("sha256", secret).update("source:192.0.2.7").digest("hex"));
+  await assert.rejects(signer(caddy, { "x-forwarded-for": "192.0.2.1" })(propertyId, body), /verified enquiry source/);
+  await assert.rejects(signer(caddy, { "x-leia-client-ip": "192.0.2.1, 192.0.2.2" })(propertyId, body), /verified enquiry source/);
+  await assert.rejects(signer({ LEIA_ENQUIRY_INGRESS: "other" }, {
+    host: "example.com", "x-leia-client-ip": "192.0.2.1",
+  })(propertyId, body), /trusted enquiry ingress/);
+});
+
 test("the explicit preview mode is limited to loopback web and API origins", async () => {
   const local = { LEIA_ENQUIRY_LOCAL_PREVIEW: "1", LEIA_API_ORIGIN: "http://127.0.0.1:8000" };
   assert.match(await signer(local, { host: "127.0.0.1:3000" })(propertyId, body), /^v1\./);

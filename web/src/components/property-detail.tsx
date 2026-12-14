@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import Image from "next/image";
 import Link from "next/link";
 import { ConsultationForm } from "@/components/consultation-form";
-import { publicConsultationsEnabled } from "@/lib/consultations";
+import { publicConsultationsEnabled, publicContactPhone } from "@/lib/consultations";
 import { PropertyPanorama } from "@/components/property-panorama";
 import { PropertyShare } from "@/components/property-share";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
@@ -47,6 +47,7 @@ function PropertyGallery({ property }: { property: PublicPropertyDetail }) {
 
 export function PropertyDetail({ property }: { property: PublicPropertyDetail }) {
   const consultationsEnabled = publicConsultationsEnabled();
+  const contactPhone = consultationsEnabled ? null : publicContactPhone();
   const facts = [
     property.bedrooms !== null && property.property_type !== "plot"
       ? { label: "Bedrooms", value: formatNumber(property.bedrooms) }
@@ -96,6 +97,11 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
           {consultationsEnabled && (
             <a href="#consultation" className="primary-action mt-5 w-full">
               Book a Consultation <span aria-hidden="true">↓</span>
+            </a>
+          )}
+          {contactPhone && (
+            <a href={`tel:${contactPhone}`} className="primary-action mt-5 w-full">
+              Call LEIA {contactPhone}
             </a>
           )}
         </aside>
