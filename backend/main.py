@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,7 +35,7 @@ import ai_guard
 import search_parser
 from observability import SearchEvent, install_request_ids
 from property_models import FacingDirection
-from rate_limits import limit_chat, limit_maps
+from rate_limits import consume, limit_chat, limit_maps
 from studio_inputs import router as studio_inputs_router
 from studio_review import files_router as studio_files_router, router as studio_review_router
 from nearby_places import Category, router as nearby_router, shortest_nearby_walk
@@ -103,9 +103,18 @@ app.include_router(studio_inputs_router)
 app.include_router(studio_review_router)
 app.include_router(studio_files_router)
 
+# Browser access is opt-in. Never mirror an untrusted request origin.
+web_origin = os.getenv("LEIA_WEB_ORIGIN", "")
+if web_origin and (
+    web_origin not in {o.strip() for o in os.getenv("LEIA_AUTH_ORIGINS", "").split(",")}
+    or not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?|http://(?:localhost|127[.]0[.]0[.]1):[0-9]+", web_origin)
+):
+    raise RuntimeError("Set an exact trusted LEIA_WEB_ORIGIN in LEIA_AUTH_ORIGINS")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        *([web_origin] if web_origin else []),
         "http://localhost:8081",
         "http://127.0.0.1:8081",
         "http://localhost:8082",
@@ -710,7 +719,7 @@ def run_search(filters: SearchFilters, event: SearchEvent, notes: list[str], uns
 
 
 def answer_customer_search(message: str, saved: SearchFilters, user: dict, event: SearchEvent,
-                           prefetched=None, inline_ai: bool = True) -> dict:
+                           prefetched=None, inline_ai: bool = True, *, guest: bool = False) -> dict:
     """``prefetched``: Groq result obtained before the chat transaction. ``inline_ai=False``: never call
     Groq here (the /chat transaction holds a connection); without a prefetch, fall back instead."""
     previous = saved.model_dump()
@@ -748,6 +757,10 @@ def answer_customer_search(message: str, saved: SearchFilters, user: dict, event
             return {"reply": problem, **same}
         event.set(route="deterministic")
         return run_search(filters, event, parsed.notes, parsed.unsupported)
+
+    if guest:
+        return {"reply": "Try a locality, home type or budget, like “2 BHK in Pendurthi”. "
+                "You can also use the filters on Browse properties.", **same}
 
     # needs_ai: natural language the deterministic parser could not fully account for.
     settings = ai_guard.load_settings()
@@ -898,6 +911,24 @@ def compare_reply(cursor, conversation_id: UUID, message: str) -> str:
 @app.get("/health")
 def health():
     return {"status": "LEIA backend is running"}
+
+
+class GuestSearch(BaseModel):
+    message: str = Field(min_length=1, max_length=320)
+    filters: SearchFilters = Field(default_factory=SearchFilters)
+
+
+@app.post("/guest-search")
+def guest_search(body: GuestSearch, request: Request, response: Response):
+    """Ephemeral public listing search. No conversation access or model requests."""
+    consume("guest-search", request.client.host if request.client else "unknown", 20, 60)
+    response.headers["Cache-Control"] = "no-store"
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(422, "Enter a search.")
+    # A common romanised Telugu question ending carries no filter information.
+    message = re.sub(r"(?i)\s+unnaa?ya[?!.]*$", "", message)
+    return answer_customer_search(message, body.filters, {}, SearchEvent(), inline_ai=False, guest=True)
 
 
 @app.get("/properties")
