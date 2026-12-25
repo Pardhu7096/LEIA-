@@ -8,7 +8,7 @@ import { formatPrice } from "@/lib/property-display";
 type Match = { id: string; title: string; price: number | null; location: string };
 type Turn = { question: string; reply: string; properties: Match[] };
 
-export function AskLeia({ origin }: { origin: string }) {
+export function AskLeia({ origin, consultations = false }: { origin: string; consultations?: boolean }) {
   const [question, setQuestion] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [mode, setMode] = useState<"guest" | "login" | "register" | "member">("guest");
@@ -212,17 +212,22 @@ export function AskLeia({ origin }: { origin: string }) {
                 </p>
                 <p className="whitespace-pre-line my-3">{turn.reply}</p>
                 {turn.properties.map((home) => (
-                  <Link
-                    prefetch={false}
-                    key={home.id}
-                    className="block bg-mint rounded-xl p-3 mt-2"
-                    href={"/properties/" + encodeURIComponent(home.id)}
-                  >
-                    <strong>
-                      {home.title} <Arrow />
-                    </strong>{" "}
-                    · {home.location} {typeof home.price === "number" && formatPrice(home.price)}
-                  </Link>
+                  <div key={home.id} className="bg-mint rounded-xl p-3 mt-2 flex flex-wrap items-center justify-between gap-3">
+                    <Link prefetch={false} className="min-w-0 break-words" href={"/properties/" + encodeURIComponent(home.id)}>
+                      <strong>{home.title} <Arrow /></strong>{" "}
+                      · {home.location} {typeof home.price === "number" && formatPrice(home.price)}
+                    </Link>
+                    {consultations && (
+                      <Link
+                        prefetch={false}
+                        className="secondary-action text-sm"
+                        aria-label={"Request a consultation for " + home.title}
+                        href={"/properties/" + encodeURIComponent(home.id) + "#consultation"}
+                      >
+                        Request a consultation
+                      </Link>
+                    )}
+                  </div>
                 ))}
               </div>
             ))}
