@@ -1,4 +1,18 @@
 # Isolated one-time preview. Run from the checked-out branch in Docker Desktop.
+param([switch]$Gemini)
+$prefix = 'leia-ask'
+$apiPort = 8100
+$webPort = 3100
+$aiOptions = @('-e', 'LEIA_AI_ENABLED=false')
+if ($Gemini) {
+    $prefix = 'leia-gemini'
+    $apiPort = 8200
+    $webPort = 3200
+    $aiOptions = @('-e', 'GEMINI_API_KEY', '-e', 'LEIA_AI_PROVIDER=gemini',
+        '-e', 'LEIA_GUEST_AI_ENABLED=true', '-e', 'LEIA_AI_ENABLED=true',
+        '-e', 'LEIA_AI_MAX_ATTEMPTS=1', '-e', 'LEIA_AI_GLOBAL_PER_DAY=20',
+        '-e', 'LEIA_AI_DAILY_BUDGET_INR=5')
+}
 $ErrorActionPreference = 'Stop'
 function Invoke-PreviewDocker {
     & docker @args
@@ -18,27 +32,31 @@ try {
     if ((Invoke-PreviewDocker context show) -ne 'desktop-linux') { throw 'Select Docker Desktop Linux first.' }
     $sha = git rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Run from a git worktree.' }
-    $api = "leia-ask-api:$sha"
-    $web = "leia-ask-web:$sha"
-    $network = 'leia-ask-preview'
+    $api = "${prefix}-api:$sha"
+    $web = "${prefix}-web:$sha"
+    $network = "${prefix}-preview"
     if ((Invoke-PreviewDocker network ls --format '{{.Name}}') -contains $network) {
-        throw 'Preview network already exists. Check docker ps -a --filter name=leia-ask before retrying.'
+        throw "Preview network already exists. Check docker ps -a --filter name=$prefix before retrying."
     }
-    Invoke-PreviewDocker build --platform linux/amd64 -f deploy/lightsail/api.Dockerfile --build-arg EXPO_PUBLIC_API_URL=http://127.0.0.1:8100 -t $api .
+    Invoke-PreviewDocker build --platform linux/amd64 -f deploy/lightsail/api.Dockerfile --build-arg EXPO_PUBLIC_API_URL=http://127.0.0.1:$apiPort -t $api .
     Invoke-PreviewDocker build --platform linux/amd64 -f deploy/lightsail/web.Dockerfile -t $web .
     $dbPass = [guid]::NewGuid().ToString('N')
     $appPass = [guid]::NewGuid().ToString('N')
     $jwt = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+    if ($Gemini -and !$env:GEMINI_API_KEY) {
+        $key = Read-Host 'Gemini API key for local synthetic searches only' -AsSecureString
+        if (!$key.Length) { throw 'Missing Gemini key' }
+    }
     Invoke-PreviewDocker network create $network
-    Invoke-PreviewDocker run -d --network $network --name leia-ask-db -e POSTGRES_DB=leia -e "POSTGRES_PASSWORD=$dbPass" postgres:16-bookworm
+    Invoke-PreviewDocker run -d --network $network --name ${prefix}-db -e POSTGRES_DB=leia -e "POSTGRES_PASSWORD=$dbPass" postgres:16-bookworm
     for ($i=0; $i -lt 60; $i++) {
-        docker exec leia-ask-db pg_isready -q -h 127.0.0.1 -U postgres -d leia
+        docker exec ${prefix}-db pg_isready -q -h 127.0.0.1 -U postgres -d leia
         if ($LASTEXITCODE -eq 0) { break }
         Start-Sleep -Seconds 1
     }
     if ($i -eq 60) { throw 'Preview database did not start.' }
-    Invoke-PreviewDocker exec leia-ask-db psql -U postgres -d leia -v ON_ERROR_STOP=1 -c "CREATE ROLE leia_app LOGIN PASSWORD '$appPass' NOSUPERUSER NOCREATEDB NOCREATEROLE"
-    Invoke-PreviewDocker run --rm --network $network -e "DATABASE_URL=postgresql://postgres:${dbPass}@leia-ask-db:5432/leia" -e "JWT_SECRET=$jwt" $api python -m migrate_crm
+    Invoke-PreviewDocker exec ${prefix}-db psql -U postgres -d leia -v ON_ERROR_STOP=1 -c "CREATE ROLE leia_app LOGIN PASSWORD '$appPass' NOSUPERUSER NOCREATEDB NOCREATEROLE"
+    Invoke-PreviewDocker run --rm --network $network -e "DATABASE_URL=postgresql://postgres:${dbPass}@${prefix}-db:5432/leia" -e "JWT_SECRET=$jwt" $api python -m migrate_crm
     $seed = @'
 WITH agent AS (
   INSERT INTO public.users (id,name,email,password_hash,role)
@@ -47,15 +65,21 @@ WITH agent AS (
 INSERT INTO public.properties (id,created_by,title,property_type,locality,city,price,bedrooms,area_sqft,status,availability)
 SELECT gen_random_uuid(),id,'Preview - Pendurthi 2 BHK','flat','Pendurthi','Visakhapatnam',4800000,2,1100,'approved','available' FROM agent;
 '@
-    Invoke-PreviewDocker exec leia-ask-db psql -U postgres -d leia -v ON_ERROR_STOP=1 -c $seed
-    Invoke-PreviewDocker run -d --name leia-ask-api --network $network --network-alias api -p 127.0.0.1:8100:8000 -e "DATABASE_URL=postgresql://leia_app:${appPass}@leia-ask-db:5432/leia" -e "JWT_SECRET=$jwt" -e GROQ_API_KEY=disabled-local-test -e LEIA_AI_ENABLED=false -e STUDIO_ALLOW_PAID=0 -e MARKETING_JOBS_ENABLED=false -e LEIA_PUBLIC_CONSULTATIONS_ENABLED=false -e "LEIA_AUTH_ORIGINS=http://127.0.0.1:8100,http://127.0.0.1:3100" -e LEIA_WEB_ORIGIN=http://127.0.0.1:3100 $api
-    Wait-PreviewUrl 'http://127.0.0.1:8100/health'
-    $found = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8100/guest-search' -ContentType application/json -Body '{"message":"2 BHK flats in Pendurthi"}'
+    Invoke-PreviewDocker exec ${prefix}-db psql -U postgres -d leia -v ON_ERROR_STOP=1 -c $seed
+    $previousKey = $env:GEMINI_API_KEY
+    try {
+        if ($Gemini -and !$previousKey) {
+            $env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new('', $key).Password
+        }
+        Invoke-PreviewDocker run -d --name ${prefix}-api --network $network --network-alias api -p 127.0.0.1:${apiPort}:8000 -e "DATABASE_URL=postgresql://leia_app:${appPass}@${prefix}-db:5432/leia" -e "JWT_SECRET=$jwt" -e GROQ_API_KEY=disabled-local-test @aiOptions -e STUDIO_ALLOW_PAID=0 -e MARKETING_JOBS_ENABLED=false -e LEIA_PUBLIC_CONSULTATIONS_ENABLED=false -e "LEIA_AUTH_ORIGINS=http://127.0.0.1:$apiPort,http://127.0.0.1:$webPort" -e LEIA_WEB_ORIGIN=http://127.0.0.1:$webPort $api
+    } finally { $env:GEMINI_API_KEY = $previousKey }
+    Wait-PreviewUrl "http://127.0.0.1:$apiPort/health"
+    $found = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$apiPort/guest-search" -ContentType application/json -Body '{"message":"2 BHK flats in Pendurthi"}'
     if ($found.properties.Count -ne 1) { throw 'Expected one guest result.' }
     $followUp = @{ message = 'Under 30 lakhs'; filters = $found.filters } | ConvertTo-Json -Depth 6
-    $below = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8100/guest-search' -ContentType application/json -Body $followUp
+    $below = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$apiPort/guest-search" -ContentType application/json -Body $followUp
     if ($below.properties.Count -ne 0 -or $below.filters.location -ne 'Pendurthi' -or $below.filters.bedrooms -ne 2) { throw 'Guest follow-up failed.' }
-    Invoke-PreviewDocker run -d --name leia-ask-web --network $network -p 127.0.0.1:3100:3000 -e LEIA_API_ORIGIN=http://127.0.0.1:8100 -e LEIA_INTERNAL_API_ORIGIN=http://api:8000 -e LEIA_PRIVACY_CONTACT=test@example.com -e LEIA_PUBLIC_CONSULTATIONS_ENABLED=false $web
-    Wait-PreviewUrl 'http://127.0.0.1:3100/'
-    Write-Host 'Preview ready at http://127.0.0.1:3100/ - synthetic data only'
+    Invoke-PreviewDocker run -d --name ${prefix}-web --network $network -p 127.0.0.1:${webPort}:3000 -e LEIA_API_ORIGIN=http://127.0.0.1:$apiPort -e LEIA_INTERNAL_API_ORIGIN=http://api:8000 -e LEIA_PRIVACY_CONTACT=test@example.com -e LEIA_PUBLIC_CONSULTATIONS_ENABLED=false $web
+    Wait-PreviewUrl "http://127.0.0.1:$webPort/"
+    Write-Host "Preview ready at http://127.0.0.1:$webPort/ - synthetic data only"
 } finally { Pop-Location }

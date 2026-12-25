@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 import db_metrics
+import gemini_search
 from database import get_connection
 from rate_limits import consume
 
@@ -82,9 +83,10 @@ class AISettings:
 
 def load_settings() -> AISettings:
     monthly = _env_float("LEIA_AI_MONTHLY_BUDGET_INR", 500.0)
+    gemini = os.getenv("LEIA_AI_PROVIDER") == "gemini"
     return AISettings(
         enabled=os.getenv("LEIA_AI_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"},
-        model=os.getenv("LEIA_AI_MODEL", "openai/gpt-oss-20b"),
+        model=gemini_search.MODEL if gemini else os.getenv("LEIA_AI_MODEL", "openai/gpt-oss-20b"),
         timeout_s=_env_float("LEIA_AI_TIMEOUT_SECONDS", 10.0),
         max_attempts=max(1, min(_env_int("LEIA_AI_MAX_ATTEMPTS", 2), 3)),
         backoff_base_s=_env_float("LEIA_AI_BACKOFF_SECONDS", 0.5),
@@ -96,8 +98,8 @@ def load_settings() -> AISettings:
         global_per_minute=_env_int("LEIA_AI_GLOBAL_PER_MINUTE", 25),
         global_per_day=_env_int("LEIA_AI_GLOBAL_PER_DAY", 900),
         # Groq console models table (2026-11-26): gpt-oss-20b $0.075 / 1M input, $0.30 / 1M output.
-        price_in_usd_per_m=_env_float("LEIA_AI_PRICE_INPUT_USD_PER_M", 0.075),
-        price_out_usd_per_m=_env_float("LEIA_AI_PRICE_OUTPUT_USD_PER_M", 0.30),
+        price_in_usd_per_m=0.25 if gemini else _env_float("LEIA_AI_PRICE_INPUT_USD_PER_M", 0.075),
+        price_out_usd_per_m=1.50 if gemini else _env_float("LEIA_AI_PRICE_OUTPUT_USD_PER_M", 0.30),
         usd_to_inr=_env_float("LEIA_AI_USD_TO_INR", 90.0),  # unverified assumption; keep conservative
         monthly_budget_inr=monthly,
         daily_budget_inr=_env_float("LEIA_AI_DAILY_BUDGET_INR", round(monthly / 20, 2)),
@@ -206,6 +208,11 @@ def guarded_completion(user_id: str, create, messages: list[dict], usage: Usage,
     settings = load_settings()
     if not settings.enabled:
         raise AIUnavailable("disabled")
+    gemini = os.getenv("LEIA_AI_PROVIDER") == "gemini"
+    if gemini:
+        if not os.getenv("GEMINI_API_KEY"):
+            raise AIUnavailable("disabled")
+        create = gemini_search.complete
     est_in = estimate_input_tokens(messages)
     if est_in > settings.max_input_tokens:
         raise AIUnavailable("input_too_large")
@@ -237,7 +244,7 @@ def guarded_completion(user_id: str, create, messages: list[dict], usage: Usage,
         except Exception as error:  # noqa: BLE001
             db_metrics.record_ai((time.perf_counter() - provider_started) * 1000)
             # A timed-out request may still be billed: keep the worst case as spent.
-            billed = worst if type(error).__name__ == "APITimeoutError" else 0
+            billed = worst if gemini or type(error).__name__ == "APITimeoutError" else 0
             settle(periods, worst, billed, 0, 0)
             usage.cost_micro_inr += billed
             if attempt + 1 < settings.max_attempts and _is_retryable(error):
