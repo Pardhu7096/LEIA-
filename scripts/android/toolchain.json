@@ -1,0 +1,89 @@
+{
+  "_comment": "Pinned Android build toolchain for LEIA. Build scripts refuse to run if the machine does not match. Contains no secrets.",
+  "node": "22.16.0",
+  "java": {
+    "vendor": "Eclipse Adoptium (Temurin)",
+    "version": "17.0.21",
+    "runtime": "17.0.21+9",
+    "default_home": "D:\\Java\\temurin-17.0.21+9"
+  },
+  "gradle": {
+    "version": "9.4.1",
+    "distribution_url": "https://services.gradle.org/distributions/gradle-9.4.1-bin.zip",
+    "distribution_sha256": "2ab2958f2a1e51120c326cad6f385153bb11ee93b3c216c5fccebfdfbb7ec6cb",
+    "max_workers": 2,
+    "kotlin_compiler_execution_strategy": "in-process",
+    "_resources_note": "Build machine: 8 logical CPUs, 7.9 GB RAM. Default parallelism exhausted virtual memory on 2026-11-25 (clang crashes, 'Insufficient system resources', Windows event 2004). The only successful build (2026-11-24) used --max-workers=2 and in-process Kotlin."
+  },
+  "android_sdk": {
+    "default_root": "D:\\Android\\Sdk",
+    "platform": "android-37.0",
+    "build_tools": "36.0.0",
+    "ndk": "27.1.12297006",
+    "cmake": "3.22.1",
+    "additional_build_tools": [
+      "37.0.0"
+    ],
+    "_additional_note": "AGP for compileSdk 37 also requires build-tools 37.0.0 (2026-11-23 failure: 'Failed to install build-tools;37.0.0')."
+  },
+  "android_app": {
+    "compile_sdk": 37,
+    "target_sdk": 36,
+    "min_sdk": 24,
+    "abi": "arm64-v8a"
+  },
+  "caches": {
+    "gradle_user_home": "D:\\DevCaches\\gradle",
+    "npm_cache": "D:\\DevCaches\\npm",
+    "short_build_root": "D:\\LB"
+  },
+  "forbidden_permissions": [
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+    "android.permission.FOREGROUND_SERVICE_LOCATION"
+  ],
+  "apps": {
+    "agent": {
+      "dir": "agent-app",
+      "application_id": "com.leiarealestate.agent",
+      "display_name": "LEIA Agent CRM",
+      "expo": "58.0.23",
+      "react_native": "0.88.1",
+      "min_version_code": 3,
+      "original_demo": {
+        "file": "LEIA-Agent-CRM-Demo.apk",
+        "sha256": "64765c0d086401d72d84c4a1cdf24a592c9d5e3720077a45c63f7bdf9d13cdd1",
+        "version_code": 1,
+        "version_name": "1.0.0"
+      },
+      "release_key_alias": "leia-agent-upload",
+      "release_cert_sha256": "c62878de2733bd30035721109a6caa8d267724c2382d963afaec235e299a760a"
+    },
+    "customer": {
+      "dir": "frontend",
+      "application_id": "com.leiarealestate.customer",
+      "display_name": "LEIA",
+      "expo": "58.0.22",
+      "react_native": "0.88.1",
+      "min_version_code": 3,
+      "original_demo": {
+        "file": "LEIA-Customer-Demo.apk",
+        "sha256": "1e6a4115eee45b8d29f1c462e90439fd67aab81a17dc51b6a59722cc0e35653e",
+        "version_code": 1,
+        "version_name": "1.0.0"
+      },
+      "release_key_alias": "leia-customer-upload",
+      "release_cert_sha256": "c1f7bfc158740aaca69492234ffa099003fce466f53d706129e7aefb0847ef14",
+      "forbidden_permissions": [
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT"
+      ],
+      "_forbidden_note": "Pulled in by androidx.biometric via expo-secure-store; LEIA never uses requireAuthentication or biometrics (blocked in frontend/app.json)."
+    }
+  },
+  "signing": {
+    "debug_public_cert_sha256": "fac61745dc0903786fb9ede62a962b399f7348f0bb6f899b8332667591033b9c",
+    "_debug_note": "Public React Native template debug key. Both installed demos use it. Staging-only; anyone can sign with it.",
+    "release_cert_sha256": null,
+    "_release_note": "Release signing uses a SEPARATE key per app: apps.<app>.release_cert_sha256. Since vc3 (2026-11-28) the keys are Expo-managed (EAS credentials for @pardhu_m9_t/leia-customer and leia-agent-crm, owner-approved); the owner keeps an encrypted offline backup. Only public certificate fingerprints are recorded here. signing.release_cert_sha256 is unused and must stay null."
+  }
+}

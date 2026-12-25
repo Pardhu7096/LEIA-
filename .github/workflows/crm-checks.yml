@@ -1,0 +1,135 @@
+name: CRM checks
+on:
+  push:
+    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', 'deploy/lightsail/**', '.github/workflows/crm-checks.yml', '.github/workflows/lightsail-checks.yml']
+  pull_request:
+    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', '.github/workflows/crm-checks.yml']
+permissions:
+  contents: read
+jobs:
+  agent-app:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: agent-app/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:forms
+      - run: npm run test:location
+      - run: node --experimental-strip-types --test tests/staffSession.test.mjs
+      - run: npm run test:lifecycle
+  customer-app:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      EXPO_OFFLINE: '1'
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:session
+      - run: npm run test:facts
+      - run: node --experimental-strip-types --test tests/roomTours.test.mjs
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+  crm-api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: crm-test-only
+          POSTGRES_DB: crm_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/crm_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements-test.txt
+      - run: python -m pytest backend/tests/test_crm.py backend/tests/test_customer_session.py -q
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_deletion_test;'
+      - run: python -m pytest backend/tests/test_account_deletion.py backend/tests/test_deletion_ledger.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_deletion_test
+      # Digital Studio tests need their own empty database.
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_marketing_test;'
+      # Same pinned, checksum-verified ffprobe the Render build installs.
+      - run: bash scripts/render/install-ffprobe.sh "$RUNNER_TEMP/studio-bin" && echo "$RUNNER_TEMP/studio-bin" >> "$GITHUB_PATH"
+      - run: python -m pytest backend/tests/test_studio_web.py backend/tests/test_studio_render.py -q
+      - run: python -m pytest backend/tests/test_marketing_jobs.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_marketing_test
+      # Render worker, review API and links (FFmpeg render test skips without LEIA_FFMPEG_DIR).
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_studio_worker_test;'
+      - run: python -m pytest backend/tests/test_studio_worker.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_studio_worker_test
+      # Pilot search: parser, chat filters and the 100-question evaluation (mocked Groq, no database).
+      - run: python -m pytest backend/tests/test_chat_filters.py backend/tests/test_facing.py backend/tests/test_search_eval.py -q
+      # Hybrid /chat and the AI cost guard each need their own empty database.
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_test;' -c 'CREATE DATABASE leia_ai_test;'
+      - run: python -m pytest backend/tests/test_hybrid_search.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_test
+      - run: python -m pytest backend/tests/test_ai_guard.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_ai_test
+      # Connection pool: leaks, rollback, isolation, exhaustion/recovery, restarts, concurrency.
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_pool_test;'
+      - run: python -m pytest backend/tests/test_db_pool.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_pool_test
+      # Migration 014 (builders and project facts): existing-record safety + rollback, then the feature.
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_migration_test;' -c 'CREATE DATABASE leia_builder_test;'
+      - run: python -m pytest backend/tests/test_migration_014.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_migration_test
+      - run: python -m pytest backend/tests/test_builder_fields.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_builder_test
+      # Admin "Reopen for edits" lifecycle (migration 017).
+      - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_reopen_test;'
+      - run: python -m pytest backend/tests/test_property_reopen.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_reopen_test

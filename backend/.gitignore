@@ -7,3 +7,8 @@ __pycache__/
 node_modules/
 .expo/
 dist/
+.render-jwt-secret
+installed-packages.txt
+
+# Generated Agent CRM static assets
+/agent_web/
