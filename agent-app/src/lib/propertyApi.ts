@@ -8,6 +8,8 @@ export type PropertySummary = {
   status: string;
   availability: string;
   version: number;
+  // Set while a draft waits for corrections an admin asked for (older servers omit it).
+  correction_reason?: string | null;
 };
 
 export async function readResponse(response: Response) {

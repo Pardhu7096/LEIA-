@@ -2490,6 +2490,70 @@ def test_room_panoramas_database_permissions_versions_and_public_visibility(data
                            headers=headers(owner)).status_code == 404
 
 
+def test_room_panoramas_accept_slashes_in_room_names(database, monkeypatch):
+    """Audit finding H3: the Agent CRM suggests "Hall / Living room", which used to answer 404."""
+    from io import BytesIO
+    from urllib.parse import quote
+    from PIL import Image
+    import auth
+    import property_media
+
+    connect = database
+    for module in (property_media, auth, crm):
+        monkeypatch.setattr(module, "get_connection", connect)
+    app = FastAPI()
+    app.include_router(property_media.router)
+    app.include_router(crm.router)
+    owner, other, admin = [staff(connect, role) for role in ("agent", "agent", "admin")]
+
+    def headers(user):
+        return {"Authorization": "Bearer " + create_access_token(user["id"])["access_token"]}
+
+    def panorama(colour):
+        buffer = BytesIO()
+        Image.new("RGB", (1024, 512), colour).save(buffer, format="JPEG")
+        return buffer.getvalue()
+
+    with TestClient(app) as http:
+        listing = http.post("/staff/properties", json={
+            "title": "Slash room test", "property_type": "flat", "locality": "MVP Colony",
+            "city": "Visakhapatnam", "price": 5000000, "area_sqft": 1200, "bedrooms": 3, "listing_consent": True,
+        }, headers=headers(owner)).json()
+        base, version = f"/staff/properties/{listing['id']}", listing["version"]
+
+        def send(method, room, user=owner, **extra):
+            nonlocal version
+            reply = http.request(method, f"{base}/panoramas/{quote(room, safe='')}", params={"version": version},
+                                 headers=headers(user), **extra)
+            if reply.status_code == 200:
+                version = reply.json()["version"]
+            return reply
+
+        rooms = ["Hall / Living room", "Kitchen", "A/B/C", "హాల్ / లివింగ్", "50% / 100% #1?"]
+        ids = {}
+        for room in rooms:
+            reply = send("PUT", room, content=panorama("blue"))
+            assert reply.status_code == 200, (room, reply.text)
+            ids[room] = reply.json()["id"]
+        saved = {r["room"]: r["id"] for r in http.get(f"{base}/panoramas", headers=headers(owner)).json()}
+        assert saved == ids  # stored exactly as typed
+        # Replacing keeps the id. Validation and ownership still apply to these names.
+        assert send("PUT", "hall / living ROOM", content=panorama("red")).json()["id"] == ids["Hall / Living room"]
+        assert send("PUT", "Hall / Living room", user=other, content=panorama("red")).status_code == 404
+        assert send("DELETE", "Hall / Living room", user=other).status_code == 404
+        assert send("PUT", "/" * 61, content=panorama("red")).status_code == 422
+        assert send("PUT", "Hall / Living room", content=b"invalid").status_code == 422
+        assert send("DELETE", "A/B/C").status_code == 200
+        assert send("DELETE", "A/B/C").status_code == 404
+
+        version = http.post(f"{base}/submit", json={"version": version}, headers=headers(owner)).json()["version"]
+        assert http.post(f"{base}/approve", json={"version": version}, headers=headers(admin)).status_code == 200
+        public = {r["room"]: r["tour"] for r in http.get(f"/properties/{listing['id']}/panoramas").json()}
+        assert set(public) == set(rooms) - {"A/B/C"}
+        assert http.get(public["Hall / Living room"]).status_code == 200
+        assert http.get(f"/property-media/{ids['Hall / Living room']}").content[:2] == b"\xff\xd8"
+
+
 def test_room_panoramas_keep_first_spelling_and_sort_naturally(database, monkeypatch):
     """F2: replacing a room keeps the name it was first saved with, and rooms are listed
     in natural, case-insensitive order for staff and customers. One row per room."""

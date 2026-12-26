@@ -196,6 +196,14 @@ class PropertyDraft(BaseModel):
 class PropertyUpdate(PropertyDraft):
     version: int = Field(ge=1, le=2147483647)
 
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_correction_reason(cls, data):
+        """Read-only: a client may send a listing back exactly as it received it."""
+        if isinstance(data, dict):
+            data = {key: value for key, value in data.items() if key != "correction_reason"}
+        return data
+
 
 class PropertySummary(BaseModel):
     id: UUID
@@ -209,6 +217,7 @@ class PropertySummary(BaseModel):
     created_at: datetime
     updated_at: datetime
     version: int
+    correction_reason: str | None = None
 
 
 class PropertyDetails(PropertyDraft):
@@ -219,3 +228,4 @@ class PropertyDetails(PropertyDraft):
     created_at: datetime
     updated_at: datetime
     version: int
+    correction_reason: str | None = None

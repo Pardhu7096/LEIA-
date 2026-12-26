@@ -10,6 +10,8 @@ import {
   REOPEN_REASON_MAX,
   REOPEN_WARNING,
   reopenRequest,
+  RETURN_NOTE,
+  returnRequest,
 } from "../lib/listingLifecycle";
 
 import {
@@ -57,6 +59,8 @@ export default function PropertyWorkspace({
       rera_source?: string;
     }) | null
   >(null);
+  // Admin only: what the agent must correct before this submitted listing can be approved.
+  const [returnReason, setReturnReason] = useState<string | null>(null);
   // Admin only: confirmation for moving an approved listing back to draft.
   const [reopening, setReopening] = useState<{ id: string; reason: string } | null>(null);
   // Admin only: confirmation for marking a listing sold, withdrawn or available again.
@@ -102,6 +106,7 @@ export default function PropertyWorkspace({
         const details = await readResponse(await authFetch(path));
         if (details.status !== "submitted") throw new Error("Refresh the list to see the current status.");
         setReview(details);
+        setReturnReason(null);
         return;
       }
       await readResponse(await authFetch(`${path}/${action}`, {
@@ -111,6 +116,34 @@ export default function PropertyWorkspace({
       }));
       setReview(null);
       setSuccess(action === "submit" ? "Submitted for admin review." : "Published to LEIA search.");
+      setRefresh((value) => value + 1);
+    } catch (error) {
+      setActionError({ id: property.id, message: errorMessage(error) });
+    } finally {
+      actionInFlight.current = false;
+      setActionBusy(false);
+      onBusyChange(false);
+    }
+  }
+
+  async function returnListing(property: PropertySummary) {
+    if (returnReason === null || actionInFlight.current) return;
+    setActionError(null);
+    let request;
+    try {
+      request = returnRequest(property, returnReason);
+    } catch (error) {
+      setActionError({ id: property.id, message: errorMessage(error) });
+      return;
+    }
+    actionInFlight.current = true;
+    setActionBusy(true);
+    onBusyChange(true);
+    try {
+      await readResponse(await authFetch(request.path, request.init));
+      setReview(null);
+      setReturnReason(null);
+      setSuccess("Returned to the agent as a draft.");
       setRefresh((value) => value + 1);
     } catch (error) {
       setActionError({ id: property.id, message: errorMessage(error) });
@@ -294,6 +327,11 @@ export default function PropertyWorkspace({
             <Text style={s.muted}>
               {property.property_type.replace(/_/g, " ")}
             </Text>
+            {property.status === "draft" && property.correction_reason ? (
+              <Text style={s.error} accessibilityLabel={`Correction needed: ${property.correction_reason}`}>
+                Correction needed: {property.correction_reason}
+              </Text>
+            ) : null}
             {property.status === "draft" ? (
               <Pressable
                 accessibilityRole="button"
@@ -543,6 +581,55 @@ export default function PropertyWorkspace({
                 >
                   <Text style={s.buttonText}>Approve and publish</Text>
                 </Pressable>
+                {returnReason === null ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    style={s.secondary}
+                    disabled={actionBusy}
+                    onPress={() => {
+                      setActionError(null);
+                      setReturnReason("");
+                    }}
+                  >
+                    <Text style={s.secondaryText}>Return to draft</Text>
+                  </Pressable>
+                ) : (
+                  <View style={s.panel} accessibilityLabel="Confirm returning this listing">
+                    <Text style={s.muted}>{RETURN_NOTE}</Text>
+                    <Text style={s.label}>What needs correcting? (saved in the audit log)</Text>
+                    <TextInput
+                      accessibilityLabel="Correction reason"
+                      style={[s.input, s.multiline]}
+                      multiline
+                      maxLength={REOPEN_REASON_MAX}
+                      editable={!actionBusy}
+                      placeholder="For example: price does not match the owner document"
+                      value={returnReason}
+                      onChangeText={setReturnReason}
+                    />
+                    <View style={s.actions}>
+                      <Pressable
+                        accessibilityRole="button"
+                        style={s.secondary}
+                        disabled={actionBusy}
+                        onPress={() => {
+                          setReturnReason(null);
+                          setActionError(null);
+                        }}
+                      >
+                        <Text style={s.secondaryText}>Cancel</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        style={[s.button, actionBusy && s.disabled]}
+                        disabled={actionBusy}
+                        onPress={() => void returnListing(review)}
+                      >
+                        <Text style={s.buttonText}>Return to agent</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
                 <Pressable
                   accessibilityRole="button"
                   style={s.secondary}

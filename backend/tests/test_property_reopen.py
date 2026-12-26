@@ -65,9 +65,11 @@ def env():
     import main
     import nearby_places
     import property_media
+    import public_properties
     import rate_limits
 
-    modules = [auth, crm, marketing_jobs, migrate_crm, main, property_media, rate_limits, nearby_places]
+    modules = [auth, crm, marketing_jobs, migrate_crm, main, property_media, public_properties, rate_limits,
+               nearby_places]
     for extra in ("studio_inputs", "ai_guard"):
         if extra in sys.modules:
             modules.append(sys.modules[extra])
@@ -561,3 +563,133 @@ def test_relist_never_blocked_by_marketing(env, monkeypatch):
     monkeypatch.delenv("MARKETING_JOBS_ENABLED")
     with env.connect() as connection:
         assert marketing_jobs.reconcile(connection) >= 1
+
+
+# ------------------------------------------------------------------ return a submitted listing to draft (021)
+
+
+def submitted_listing(env, owner):
+    draft = env.http.post("/staff/properties", json={**LISTING, "title": f"TEST Return {uuid4().hex[:8]}"},
+                          headers=headers(owner)).json()
+    sent = env.http.post(f"/staff/properties/{draft['id']}/submit", json={"version": draft["version"]},
+                         headers=headers(owner))
+    assert sent.status_code == 200, sent.text
+    return sent.json()
+
+
+def send_back(env, user, listing, reason="Price does not match the document", version=None):
+    return env.http.post(f"/staff/properties/{listing['id']}/return-to-draft",
+                         json={"version": version or listing["version"], "reason": reason},
+                         headers=headers(user) if user else None)
+
+
+def events(env, property_id):
+    with env.connect() as connection:
+        return connection.execute("SELECT * FROM property_lifecycle_events WHERE property_id = %s "
+                                  "ORDER BY to_version", (property_id,)).fetchall()
+
+
+def test_only_admins_can_return_a_listing(env):
+    owner = make_user(env, "agent")
+    listing = submitted_listing(env, owner)
+    assert send_back(env, None, listing).status_code == 401
+    for role in ("agent", "customer"):
+        assert send_back(env, make_user(env, role), listing).status_code == 403
+    assert send_back(env, owner, listing).status_code == 403  # not even the listing's own agent
+    assert events(env, listing["id"]) == []
+    assert env.http.get(f"/staff/properties/{listing['id']}", headers=headers(owner)).json()["status"] == "submitted"
+
+
+def test_return_edit_resubmit_and_approve(env):
+    """The audit's failing scenario: a submitted listing with a wrong price, never published."""
+    http, owner, other, admin = env.http, *(make_user(env, r) for r in ("agent", "agent", "admin"))
+    listing = submitted_listing(env, owner)
+    path = f"/staff/properties/{listing['id']}"
+    before = snapshot(env, listing["id"])
+
+    returned = send_back(env, admin, listing, reason="  Price does   not match the document ")
+    assert returned.status_code == 200, returned.text
+    draft = returned.json()
+    assert (draft["status"], draft["version"]) == ("draft", listing["version"] + 1)
+    assert draft["created_by"] == str(owner["id"]) and returned.headers["cache-control"] == "no-store"
+    assert snapshot(env, listing["id"]) == before
+    event, = events(env, listing["id"])
+    assert (event["action"], event["from_status"], event["to_status"]) == ("returned", "submitted", "draft")
+    assert (event["from_version"], event["to_version"]) == (listing["version"], draft["version"])
+    assert event["actor_id"] == admin["id"] and event["reason"] == "Price does not match the document"
+
+    # The agent sees why, in the list and in the draft. Other agents see nothing.
+    mine = next(p for p in http.get("/staff/properties", headers=headers(owner)).json() if p["id"] == listing["id"])
+    assert mine["correction_reason"] == "Price does not match the document"
+    assert http.get(path, headers=headers(owner)).json()["correction_reason"] == mine["correction_reason"]
+    assert http.get(path, headers=headers(other)).status_code == 404
+    assert http.get(f"/properties/{listing['id']}").status_code == 404
+
+    edited = http.put(path, json={**LISTING, "price": 7100000, "version": draft["version"],
+                                  "correction_reason": "an agent cannot rewrite this"}, headers=headers(owner))
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["correction_reason"] == "Price does not match the document"  # until resubmitted
+    again = http.post(f"{path}/submit", json={"version": edited.json()["version"]}, headers=headers(owner))
+    assert again.status_code == 200 and again.json()["correction_reason"] is None
+
+    # A second round keeps both reasons in the audit trail.
+    second = send_back(env, admin, again.json(), reason="Add the road-facing photo").json()
+    assert second["correction_reason"] == "Add the road-facing photo"
+    final = http.post(f"{path}/submit", json={"version": second["version"]}, headers=headers(owner)).json()
+    approved = http.post(f"{path}/approve", json={"version": final["version"]}, headers=headers(admin))
+    assert approved.status_code == 200, approved.text
+    assert http.get(f"/properties/{listing['id']}").json()["price"] == 7100000
+    assert [e["reason"] for e in events(env, listing["id"])] == ["Price does not match the document",
+                                                                "Add the road-facing photo"]
+    # An unrelated reopen later does not bring back the old correction reason.
+    assert reopen(env, admin, approved.json()).json()["correction_reason"] is None
+
+
+def test_correction_reason_never_reaches_customers(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = submitted_listing(env, owner)
+    draft = send_back(env, admin, listing, reason="PRIVATE correction words").json()
+    path = f"/staff/properties/{listing['id']}"
+    sent = env.http.post(f"{path}/submit", json={"version": draft["version"]}, headers=headers(owner)).json()
+    assert env.http.post(f"{path}/approve", json={"version": sent["version"]}, headers=headers(admin)).status_code == 200
+    public = env.http.get(f"/properties/{listing['id']}").text + env.http.get("/properties", params=SEARCH).text
+    assert listing["id"] in public and "PRIVATE" not in public and "correction" not in public
+
+
+def test_return_refuses_bad_stale_and_wrong_state_requests(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    listing = submitted_listing(env, owner)
+    for reason in ("", "ab", "  a  ", "x" * 501):
+        assert send_back(env, admin, listing, reason=reason).status_code == 422
+    assert env.http.post(f"/staff/properties/{listing['id']}/return-to-draft", json={"version": listing["version"]},
+                         headers=headers(admin)).status_code == 422  # a reason is required
+    assert send_back(env, admin, listing, version=listing["version"] + 1).status_code == 409
+    assert send_back(env, admin, {"id": uuid4(), "version": 1}).status_code == 404
+    first, again = send_back(env, admin, listing), send_back(env, admin, listing)  # double tap
+    assert first.status_code == again.status_code == 200
+    assert first.json()["version"] == again.json()["version"] and len(events(env, listing["id"])) == 1
+    draft = env.http.post("/staff/properties", json=LISTING, headers=headers(owner)).json()
+    assert send_back(env, admin, draft).status_code == 409  # never submitted
+    assert send_back(env, admin, published(env, owner, admin)).status_code == 409  # published: use reopen
+
+
+def test_return_and_approve_race_has_one_winner(env):
+    owner, admin = make_user(env, "agent"), make_user(env, "admin")
+    for _ in range(5):
+        listing, outcomes, barrier = submitted_listing(env, owner), [], threading.Barrier(2)
+
+        def run(action):
+            barrier.wait()
+            try:
+                outcomes.append(action()["status"])
+            except HTTPException as error:
+                outcomes.append(error.status_code)
+
+        threads = [threading.Thread(target=run, args=(action,)) for action in (
+            lambda: crm.return_property(listing["id"], listing["version"], "Fix the price", admin),
+            lambda: crm.transition_property(listing["id"], listing["version"], admin, publish=True))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sorted(map(str, outcomes)) in (["409", "approved"], ["409", "draft"])

@@ -54,6 +54,14 @@ DETAIL_FIELDS = (
 )
 
 
+# Why an admin sent this draft back. Null once it is resubmitted; the audit row stays.
+CORRECTION_REASON = sql.SQL("""CASE WHEN p.status = 'draft' THEN (
+    SELECT CASE WHEN e.action = 'returned' THEN e.reason END
+    FROM public.property_lifecycle_events AS e
+    WHERE e.property_id = p.id AND e.action IN ('returned', 'reopened')
+    ORDER BY e.to_version DESC LIMIT 1) END AS correction_reason""")
+
+
 def columns(names, alias=None):
     return sql.SQL(", ").join(
         sql.Identifier(alias, name) if alias else sql.Identifier(name) for name in names
@@ -92,13 +100,13 @@ def save_private_details(cursor, property_id, payload):
 def read_details(cursor, property_id, user):
     cursor.execute(
         sql.SQL("""
-            SELECT {}, b.name AS builder_name, d.owner_name, d.owner_phone,
+            SELECT {}, {}, b.name AS builder_name, d.owner_name, d.owner_phone,
                 COALESCE(d.listing_consent, FALSE) AS listing_consent, d.agent_notes
             FROM public.properties AS p
             LEFT JOIN public.builders AS b ON b.id = p.builder_id
             LEFT JOIN public.property_private_details AS d ON d.property_id = p.id
             WHERE p.id = %s AND (p.created_by = %s OR %s = 'admin');
-        """).format(columns([name for name in DETAIL_FIELDS if name != "builder_name"], "p")),
+        """).format(columns([name for name in DETAIL_FIELDS if name != "builder_name"], "p"), CORRECTION_REASON),
         (property_id, user["id"], user["role"]),
     )
     record = cursor.fetchone()
@@ -238,10 +246,10 @@ def list_properties(response: Response, user=Depends(require_staff)):
     with get_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                sql.SQL("""SELECT {} FROM public.properties
-                    WHERE created_by = %s OR %s = 'admin'
-                    ORDER BY created_at DESC, id DESC LIMIT 100;""").format(
-                    columns(SUMMARY_FIELDS)
+                sql.SQL("""SELECT {}, {} FROM public.properties AS p
+                    WHERE p.created_by = %s OR %s = 'admin'
+                    ORDER BY p.created_at DESC, p.id DESC LIMIT 100;""").format(
+                    columns(SUMMARY_FIELDS, "p"), CORRECTION_REASON
                 ),
                 (user["id"], user["role"]),
             )
@@ -391,6 +399,62 @@ def approve_property(
 ):
     response.headers["Cache-Control"] = "no-store"
     return transition_property(property_id, payload.version, user, publish=True)
+
+
+class ReturnListing(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=1, le=2147483647)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def return_property(property_id, version, reason, user):
+    """Submitted -> draft for corrections, in one transaction with its audit event.
+
+    The listing stays with the agent who created it, who sees the reason, edits
+    and submits again. Facts, media and private details are kept. A repeated
+    request for the same version returns the draft instead of failing."""
+    reason = " ".join(reason.split())
+    if len(reason) < 3:
+        raise HTTPException(status_code=422, detail="Tell the agent what to correct.")
+    with get_connection() as connection, connection.cursor() as cursor:
+        row = cursor.execute(
+            "SELECT status, version FROM public.properties WHERE id = %s FOR UPDATE;", (property_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Property not found.")
+        if row["status"] == "draft":
+            replay = cursor.execute(
+                """SELECT to_version FROM public.property_lifecycle_events
+                   WHERE property_id = %s AND action = 'returned' AND from_version = %s;""",
+                (property_id, version),
+            ).fetchone()
+            if replay is not None and replay["to_version"] == row["version"]:
+                return read_details(cursor, property_id, user)  # same request again, nothing changed since
+        if row["status"] != "submitted":
+            raise HTTPException(status_code=409, detail="Only submitted listings can be returned to draft.")
+        if row["version"] != version:
+            raise HTTPException(status_code=409,
+                                detail="This listing changed. Refresh it and review the current version.")
+        new_version = cursor.execute(
+            """UPDATE public.properties SET status = 'draft', version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE id = %s RETURNING version;""", (property_id,),
+        ).fetchone()["version"]
+        cursor.execute(
+            """INSERT INTO public.property_lifecycle_events
+                   (id, property_id, action, from_status, to_status, from_version, to_version, actor_id, reason)
+               VALUES (%s, %s, 'returned', 'submitted', 'draft', %s, %s, %s, %s);""",
+            (uuid4(), property_id, version, new_version, user["id"], reason),
+        )
+        return read_details(cursor, property_id, user)
+
+
+@router.post("/{property_id}/return-to-draft", response_model=PropertyDetails)
+def return_listing(
+    property_id: UUID, payload: ReturnListing, response: Response, user=Depends(require_admin),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return return_property(property_id, payload.version, payload.reason, user)
 
 
 class ReopenListing(BaseModel):
