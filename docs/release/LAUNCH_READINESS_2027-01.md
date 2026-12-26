@@ -133,7 +133,7 @@ Follow `PHASE_3_OWNER_RELEASE_RUNBOOK.md` §2. The new env values are documented
 
 1. Build images off-host for the exact SHA.
 2. Transfer images and verify checksums.
-3. Start the DB, create the `leia_app` role, run `migrate` (expect 21 migrations, newest `020`).
+3. Start the DB, create the `leia_app` role, run `migrate` (expect 22 migrations, newest `021`).
 4. `up -d --no-build`.
 5. Run the smoke checks: `/health`, `/properties`, `/agent/`, `/account-deletion`, Studio denied.
 6. Run the capacity and recovery gates.

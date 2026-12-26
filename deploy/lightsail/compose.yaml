@@ -52,7 +52,9 @@ services:
       DATABASE_URL: ${LEIA_RUNTIME_DATABASE_URL:?Set the runtime DB URL}
       JWT_SECRET: ${LEIA_JWT_SECRET:?Set a random JWT secret}
       COOKIE_SECURE: ${LEIA_COOKIE_SECURE:-true}
-      LEIA_AUTH_ORIGINS: ${LEIA_API_ORIGIN:?Set the public API origin}
+      # The website calls this API from the visitor's browser, so both domains must be trusted.
+      LEIA_WEB_ORIGIN: https://${LEIA_WEB_HOST:?Set the web hostname}
+      LEIA_AUTH_ORIGINS: ${LEIA_API_ORIGIN:?Set the public API origin},https://${LEIA_WEB_HOST:?Set the web hostname}
       LEIA_DB_POOL_MAX_SIZE: '5'
       LEIA_AI_ENABLED: 'false'
       GROQ_API_KEY: disabled-by-launch-configuration

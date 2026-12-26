@@ -60,6 +60,8 @@ jobs:
             | age -r "$(age-keygen -y "$RUNNER_TEMP/ci-age-key")" -o "$RUNNER_TEMP/ci-leia.dump.age"
       - name: Verify pilot capacity and account deletion using synthetic data
         run: python run_benchmark.py docker compose | tee benchmark-results.txt
+      - name: Verify the website origin and concurrent uploads within the API memory limit
+        run: python check_uploads.py docker compose
       - name: Verify consultation controls at desktop and mobile widths
         run: |
           for size in 1440,900 390,844; do
