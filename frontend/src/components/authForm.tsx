@@ -1,6 +1,7 @@
 import { Link, router } from "expo-router";
 import { useState } from "react";
 import {
+  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -94,7 +95,12 @@ export default function AuthForm({
       automaticallyAdjustKeyboardInsets
     >
       <View style={s.card}>
-        <Text style={s.brand}>LEIA ✦</Text>
+        <Image
+          source={require("../../assets/images/leia.png")}
+          accessibilityLabel="LEIA AI Real Estate Assistant"
+          style={s.brand}
+          resizeMode="contain"
+        />
         <Text style={s.heading}>
           {registering ? "Find a place that feels like you." : "Welcome back."}
         </Text>
@@ -184,7 +190,7 @@ const s = StyleSheet.create({
     padding: 24,
   },
   card: { width: "100%", maxWidth: 420, gap: 16 },
-  brand: { fontSize: 28, fontWeight: "700", color: "#284F40" },
+  brand: { width: 156, height: 156, alignSelf: "center", borderRadius: 78 },
   heading: { fontSize: 30, fontWeight: "600", color: "#284F40" },
   subtitle: { color: "#627467", marginBottom: 12 },
   input: {

@@ -1,3 +1,6 @@
+import Image from "next/image";
+import brand from "./leia-header.png";
+import badge from "./leia.png";
 import type { Metadata } from "next";
 import { Arrow } from "@/components/arrow";
 import Link from "next/link";
@@ -24,13 +27,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <Link
               href="/"
               aria-label="LEIA home"
-              className="flex items-center gap-2 text-[1.35rem] font-semibold tracking-[0.22em] text-brand"
+              className="shrink-0"
             >
-              <svg width="35" height="38" viewBox="0 0 36 38" aria-hidden="true">
-                <path fill="currentColor" d="M1 35V17Q1 1 18 1t17 16v18h-6V17Q29 6 18 6T7 17v13h17v5Z" />
-                <path fill="#be7537" d="M18 10q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8" />
-              </svg>
-              LEIA
+              <Image src={brand} alt="LEIA" unoptimized className="h-12 w-16 rounded-md sm:h-[60px] sm:w-20" />
             </Link>
             <nav aria-label="Main navigation" className="flex items-center gap-3 sm:gap-7">
               <Link href="/#ask" className="font-semibold text-brand text-sm">
@@ -50,7 +49,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         </main>
         <footer className="mt-10 border-t border-line">
           <div className="page-width flex flex-wrap items-center justify-between gap-x-8 gap-y-2 py-6 text-sm text-muted">
-            <span className="font-semibold tracking-[0.24em] text-brand">LEIA</span>
+            <Image src={badge} alt="LEIA AI Real Estate Assistant — Dream, Explore, Own" unoptimized width={144} height={144} className="rounded-full" />
             <span>Properties in Visakhapatnam</span>
             <Link href="/account-deletion" className="underline underline-offset-4">
               Delete your LEIA account

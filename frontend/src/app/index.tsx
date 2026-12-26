@@ -135,7 +135,12 @@ export default function HomeScreen() {
     <SafeAreaView style={styles.screen} edges={["top", "bottom"]}>
     <KeyboardAvoidingView style={styles.screen} behavior="padding">
       <View style={styles.header}>
-        <Text style={styles.brand}>LEIA ✦</Text>
+        <Image
+          source={require("../../assets/images/leia-header.png")}
+          accessibilityLabel="LEIA"
+          style={styles.brand}
+          resizeMode="contain"
+        />
 
         <View style={styles.headerActions}>
           {!isDesktop && (
