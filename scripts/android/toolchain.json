@@ -46,8 +46,8 @@
       "dir": "agent-app",
       "application_id": "com.leiarealestate.agent",
       "display_name": "LEIA Agent CRM",
-      "expo": "58.0.23",
-      "react_native": "0.88.1",
+      "expo": "58.1.5",
+      "react_native": "0.88.2",
       "min_version_code": 3,
       "original_demo": {
         "file": "LEIA-Agent-CRM-Demo.apk",
