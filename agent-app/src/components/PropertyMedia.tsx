@@ -1,8 +1,9 @@
-import { File } from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
 import { useEffect, useRef, useState } from "react";
 import { Image, Pressable, Text, TextInput, View } from "react-native";
 
+import { uploadBatch } from "../lib/photoUpload";
+import { preparePickedPhoto } from "../lib/preparePickedPhoto";
 import { errorMessage, readResponse } from "../lib/propertyApi";
 import type { StaffFetch } from "../lib/staffSession";
 import { styles as s } from "../styles/property.styles";
@@ -32,6 +33,8 @@ export default function PropertyMedia({
   const [roomTours, setRoomTours] = useState<RoomTour[]>([]);
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
+  const [progress, setProgress] = useState("");
+  const [nearPicker, setNearPicker] = useState(false);
   const [message, setMessage] = useState("");
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const base = `/staff/properties/${propertyId}`;
@@ -68,9 +71,10 @@ export default function PropertyMedia({
     latestVersion.current = data.version;
   }
 
-  async function change(action: () => Promise<void>) {
+  async function change(action: () => Promise<void>, showAtPicker = false) {
     if (inFlight.current) return;
     inFlight.current = true;
+    setNearPicker(showAtPicker);
     setBusy(true);
     setError("");
     setMessage("");
@@ -82,6 +86,7 @@ export default function PropertyMedia({
     } finally {
       setRevision((value) => value + 1);
       inFlight.current = false;
+      setProgress("");
       setBusy(false);
       onBusyChange(false);
     }
@@ -90,37 +95,43 @@ export default function PropertyMedia({
   function upload(isPanorama: boolean) {
     const label = room.trim();
     void change(async () => {
+      if (!label) throw new Error("Select a room first.");
+      const remaining = 60 - (photos?.length ?? 0);
+      if (!isPanorama && remaining <= 0) throw new Error("Gallery full. Remove a photo first.");
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"],
         allowsMultipleSelection: !isPanorama,
+        selectionLimit: isPanorama ? 1 : remaining,
         quality: 1,
         preferredAssetRepresentationMode: ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
       });
       if (result.canceled) return;
-      const limit = isPanorama ? 12 : 5;
-      let saved = 0;
-      for (const asset of result.assets) {
-        const file = asset.file ?? new File(asset.uri);
-        try {
-          if (file.size > limit * 1024 * 1024) {
-            throw new Error(`Choose a JPEG, PNG or WebP up to ${limit} MB.`);
-          }
-          const body = await file.arrayBuffer();
-          if (isPanorama) {
-            if (!label) throw new Error("Select a room before uploading its 360° panorama.");
-            await update(panoramas + "/" + encodeURIComponent(label), "PUT", body);
-          } else {
-            await update(gallery, "POST", body, `&room=${encodeURIComponent(label)}`);
-          }
-          saved += 1;
-        } catch (cause) {
-          if (saved) setMessage(`Saved ${saved} of ${result.assets.length} photos. Select the remaining photos to retry.`);
-          throw cause;
-        }
+      if (isPanorama) {
+        const body = await preparePickedPhoto(result.assets[0], true);
+        await update(panoramas + "/" + encodeURIComponent(label), "PUT", body);
+        setMessage("360° panorama saved.");
+        return;
       }
-      setMessage(isPanorama ? "360° panorama saved." : `Saved ${saved} photo(s) in ${label}.`);
-    });
+      if (result.assets.length > remaining) throw new Error(`Select at most ${remaining} more photos.`);
+      const { saved, errors } = await uploadBatch(
+        result.assets,
+        (asset) => preparePickedPhoto(asset, false),
+        (body) => update(gallery, "POST", body, `&room=${encodeURIComponent(label)}`),
+        setProgress,
+        errorMessage,
+      );
+      if (saved) setMessage(`Saved ${saved} of ${result.assets.length} photos in ${label}.`);
+      setError(errors.join("\n"));
+    }, !isPanorama);
   }
+
+  const feedback = (
+    <>
+      {busy && <Text style={s.muted} accessibilityLiveRegion="polite">{progress || "Working…"}</Text>}
+      {!!message && <Text style={s.success} accessibilityLiveRegion="polite">{message}</Text>}
+      {!!error && <Text style={s.error} accessibilityRole="alert">{error}</Text>}
+    </>
+  );
 
   const rooms = new Map<string, Photo[]>();
   for (const photo of photos ?? []) {
@@ -144,8 +155,9 @@ export default function PropertyMedia({
             ))}
           </View>
           <TextInput style={s.input} placeholder="Room or area name" accessibilityLabel="Room or area name" value={room} onChangeText={setRoom} editable={!busy} maxLength={60} />
-          <MediaButton label="Add photos to room" disabled={busy || !room.trim() || photos === null} onPress={() => upload(false)} />
-          <Text style={s.muted}>{photos?.length ?? 0} of 60 photos · JPEG, PNG or WebP up to 5 MB each</Text>
+          <MediaButton label="Add photos to room" disabled={busy || !room.trim() || photos === null || photos.length >= 60} onPress={() => upload(false)} />
+          <Text style={s.muted}>{photos?.length ?? 0} of 60 photos · Large photos are resized automatically to fit 5 MB. HEIC conversion depends on device support.</Text>
+          {nearPicker && feedback}
         </>
       )}
       {loadError ? (
@@ -199,9 +211,7 @@ export default function PropertyMedia({
         disabled={busy || !room.trim()} onPress={() => upload(true)} />}
       <Text style={s.muted}>Legacy panorama (if previously uploaded):</Text>
       <MediaPreview path={panorama} authFetch={authFetch} revision={revision} label="Legacy panorama" optional />
-      {busy && <Text style={s.muted}>Working…</Text>}
-      {!!message && <Text style={s.success} accessibilityLiveRegion="polite">{message}</Text>}
-      {!!error && <Text style={s.error} accessibilityRole="alert">{error}</Text>}
+      {!nearPicker && feedback}
     </View>
   );
 }
