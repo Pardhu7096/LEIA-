@@ -62,8 +62,8 @@
       "dir": "frontend",
       "application_id": "com.leiarealestate.customer",
       "display_name": "LEIA",
-      "expo": "58.0.22",
-      "react_native": "0.88.1",
+      "expo": "58.1.5",
+      "react_native": "0.88.2",
       "min_version_code": 3,
       "original_demo": {
         "file": "LEIA-Customer-Demo.apk",
