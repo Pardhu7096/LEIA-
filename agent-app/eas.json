@@ -17,6 +17,19 @@
         "resourceClass": "medium",
         "credentialsSource": "remote"
       }
+    },
+    "production-apk": {
+      "distribution": "internal",
+      "node": "22.16.0",
+      "autoIncrement": false,
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api.leiahomes.in"
+      },
+      "android": {
+        "buildType": "apk",
+        "resourceClass": "medium",
+        "credentialsSource": "remote"
+      }
     }
   }
 }

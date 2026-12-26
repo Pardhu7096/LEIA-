@@ -4,7 +4,7 @@
     "slug": "leia-agent-crm",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
+    "icon": "./assets/leia.png",
     "userInterfaceStyle": "light",
     "experiments": {
       "baseUrl": "/agent"
@@ -14,14 +14,12 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#FFFFFF",
+        "foregroundImage": "./assets/leia-adaptive.png"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.leiarealestate.agent",
-      "versionCode": 4,
+      "versionCode": 5,
       "blockedPermissions": [
         "android.permission.ACCESS_BACKGROUND_LOCATION",
         "android.permission.FOREGROUND_SERVICE_LOCATION",
@@ -29,7 +27,7 @@
       ]
     },
     "web": {
-      "favicon": "./assets/favicon.png"
+      "favicon": "./assets/leia-favicon.png"
     },
     "plugins": [
       [
@@ -50,7 +48,8 @@
           "isIosBackgroundLocationEnabled": false,
           "motionUsagePermission": false
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {
