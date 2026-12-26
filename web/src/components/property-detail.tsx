@@ -1,3 +1,4 @@
+import { AskLeia } from "@/components/ask-leia";
 import { randomUUID } from "node:crypto";
 import Image from "next/image";
 import Link from "next/link";
@@ -59,7 +60,6 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
       ? { label: "Facing", value: facingDirections[property.facing] }
       : null,
   ].filter((fact) => fact !== null);
-  const mapSearch = new URLSearchParams({ api: "1", query: property.location });
 
   return (
     <article className="page-width py-8 sm:py-12">
@@ -77,34 +77,52 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
         <PropertyShare />
       </header>
       <div className="mt-7 grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(17rem,22rem)] lg:gap-8">
-        <aside aria-labelledby="overview-heading" className="state-panel min-w-0 lg:col-start-2 lg:row-start-1">
-          <h2 id="overview-heading" className="font-display text-2xl tracking-tight">Property overview</h2>
-          {property.price !== null && (
-            <p className="mt-4 break-words text-2xl font-semibold tracking-tight text-brand">
-              {formatPrice(property.price)}
-            </p>
-          )}
-          {!!facts.length && (
-            <dl className="mt-5 divide-y divide-line border-t border-line">
-              {facts.map(({ label, value }) => (
-                <div key={label} className="flex justify-between gap-2 py-3 text-sm">
-                  <dt className="text-muted">{label}</dt>
-                  <dd className="font-semibold">{value}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-          {consultationsEnabled && (
-            <a href="#consultation" className="primary-action mt-5 w-full">
-              Book a Consultation <span aria-hidden="true">↓</span>
-            </a>
-          )}
-          {contactPhone && (
-            <a href={`tel:${contactPhone}`} className="primary-action mt-5 w-full">
-              Call LEIA {contactPhone}
-            </a>
-          )}
-        </aside>
+        <div className="grid min-w-0 grid-cols-1 gap-5 lg:col-start-2 lg:row-start-1">
+          <aside aria-labelledby="overview-heading" className="state-panel min-w-0">
+            <h2 id="overview-heading" className="font-display text-2xl tracking-tight">Property overview</h2>
+            {property.price !== null && (
+              <p className="mt-4 break-words text-2xl font-semibold tracking-tight text-brand">
+                {formatPrice(property.price)}
+              </p>
+            )}
+            {!!facts.length && (
+              <dl className="mt-5 divide-y divide-line border-t border-line">
+                {facts.map(({ label, value }) => (
+                  <div key={label} className="flex justify-between gap-2 py-3 text-sm">
+                    <dt className="text-muted">{label}</dt>
+                    <dd className="font-semibold">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            {consultationsEnabled && (
+              <a href="#consultation" className="primary-action mt-5 w-full">
+                Book a Consultation <span aria-hidden="true">↓</span>
+              </a>
+            )}
+            {contactPhone && (
+              <a href={`tel:${contactPhone}`} className="primary-action mt-5 w-full">
+                Call LEIA {contactPhone}
+              </a>
+            )}
+          </aside>
+          <AskLeia
+            key={property.id}
+            origin={process.env.LEIA_API_ORIGIN || ""}
+            consultations={consultationsEnabled}
+            listing={{
+              title: property.title,
+              location: property.location || "",
+              type: propertyTypes[property.property_type],
+              price: property.price === null ? "" : formatPrice(property.price),
+              bedrooms: property.property_type === "plot" ? "not applicable" : facts.find(f => f.label === "Bedrooms")?.value || "",
+              area: facts.find(f => f.label === "Area")?.value || "",
+              facing: facts.find(f => f.label === "Facing")?.value || "",
+              amenities: property.amenities.map(key => amenityLabels[key]),
+              source: amenitySources[property.amenitySource],
+            }}
+          />
+        </div>
 
         <div className="grid min-w-0 gap-6 lg:col-start-1 lg:row-start-1">
           <PropertyGallery property={property} />
@@ -130,14 +148,13 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
             ) : <p className="mt-3 text-sm text-muted">No amenities are listed for this property.</p>}
           </section>
 
-          {property.location && (
+          {property.location.trim() && (
             <section aria-labelledby="location-heading" className="state-panel">
               <h2 id="location-heading" className="font-display text-3xl tracking-tight">Location</h2>
               <p className="mt-3 break-words text-muted">{property.location}</p>
-              <a href={`https://www.google.com/maps/search/?${mapSearch}`} target="_blank" rel="noreferrer"
-                className="secondary-action mt-4">
-                View area on Google Maps <span aria-hidden="true">↗</span>
-              </a>
+              <button type="submit" form="ask-leia-map" className="secondary-action mt-4">
+                View area map in Ask LEIA
+              </button>
             </section>
           )}
         </div>

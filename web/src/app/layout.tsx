@@ -1,3 +1,4 @@
+import { AskLink } from "@/components/ask-link";
 import Image from "next/image";
 import brand from "./leia-header.png";
 import badge from "./leia.png";
@@ -32,9 +33,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               <Image src={brand} alt="LEIA" unoptimized className="h-12 w-16 rounded-md sm:h-[60px] sm:w-20" />
             </Link>
             <nav aria-label="Main navigation" className="flex items-center gap-3 sm:gap-7">
-              <Link href="/#ask" className="font-semibold text-brand text-sm">
-                Ask LEIA
-              </Link>
+              <AskLink />
               <Link href="/properties" className="secondary-action min-h-10 px-4 py-2 sm:px-5">
                 Browse <span className="hidden sm:inline">properties</span>{" "}
                 <span aria-hidden="true">
