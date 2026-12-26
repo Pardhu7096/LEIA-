@@ -60,7 +60,6 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
       ? { label: "Facing", value: facingDirections[property.facing] }
       : null,
   ].filter((fact) => fact !== null);
-  const mapSearch = new URLSearchParams({ api: "1", query: property.location });
 
   return (
     <article className="page-width py-8 sm:py-12">
@@ -149,14 +148,13 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
             ) : <p className="mt-3 text-sm text-muted">No amenities are listed for this property.</p>}
           </section>
 
-          {property.location && (
+          {property.location.trim() && (
             <section aria-labelledby="location-heading" className="state-panel">
               <h2 id="location-heading" className="font-display text-3xl tracking-tight">Location</h2>
               <p className="mt-3 break-words text-muted">{property.location}</p>
-              <a href={`https://www.google.com/maps/search/?${mapSearch}`} target="_blank" rel="noreferrer"
-                className="secondary-action mt-4">
-                View area on Google Maps <span aria-hidden="true">↗</span>
-              </a>
+              <button type="submit" form="ask-leia-map" className="secondary-action mt-4">
+                View area map in Ask LEIA
+              </button>
             </section>
           )}
         </div>

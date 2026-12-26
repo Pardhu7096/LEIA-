@@ -1,4 +1,5 @@
 "use client";
+import { AreaMap } from "@/components/area-map";
 import { listingAnswer, type ListingFacts } from "@/lib/listing-answer";
 import { Arrow } from "@/components/arrow";
 
@@ -7,7 +8,7 @@ import { useRef, useState, type FormEvent } from "react";
 import { formatPrice } from "@/lib/property-display";
 
 type Match = { id: string; title: string; price: number | null; location: string };
-type Turn = { question: string; reply: string; properties: Match[] };
+type Turn = { id: number; question: string; reply: string; properties: Match[]; map?: string };
 
 export function AskLeia({ origin, consultations = false, listing }: {
   origin: string;
@@ -17,6 +18,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
   const [search, setSearch] = useState(false);
   const current = search ? undefined : listing;
   const [question, setQuestion] = useState("");
+  const nextTurn = useRef(0);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [mode, setMode] = useState<"guest" | "login" | "register" | "member">("guest");
   const [error, setError] = useState("");
@@ -99,13 +101,34 @@ export function AskLeia({ origin, consultations = false, listing }: {
     });
   }
 
+  function addTurn(turn: Omit<Turn, "id">) {
+    const item = { ...turn, id: nextTurn.current++ };
+    setTurns((previous) => [...previous.slice(-9), item]);
+  }
+
+  function showMap(message: string, location: string) {
+    if (mode === "login" || mode === "register") setMode("guest");
+    setError("");
+    addTurn({ question: message, reply: "Area map — " + location, properties: [], map: location });
+    requestAnimationFrame(() => {
+      const last = thread.current?.lastElementChild;
+      last?.scrollIntoView({ block: "nearest" });
+      last?.querySelector("button")?.focus({ preventScroll: true });
+    });
+  }
+
   function ask(value: string) {
     const message = value.trim();
     if (!message) return;
+    if (current?.location.trim() && /\bmaps?\b|మ్యాప్/i.test(message)) {
+      showMap(message, current.location);
+      setQuestion("");
+      return;
+    }
     void run(async () => {
       if (current) {
         const reply = listingAnswer(message, current);
-        setTurns((previous) => [...previous.slice(-9), { question: message, reply, properties: [] }]);
+        addTurn({ question: message, reply, properties: [] });
       } else {
         if (signed && !conversation.current) {
           conversation.current = (await post("/conversations", {}, token.current)).id;
@@ -117,10 +140,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
         if (typeof result.reply !== "string" || !Array.isArray(result.properties))
           throw new Error("Unexpected search response.");
         filters.current = result.filters || {};
-        setTurns((previous) => [
-          ...previous.slice(-9),
-          { question: message, reply: result.reply, properties: result.properties },
-        ]);
+        addTurn({ question: message, reply: result.reply, properties: result.properties });
       }
       setQuestion("");
       requestAnimationFrame(() => {
@@ -137,6 +157,12 @@ export function AskLeia({ origin, consultations = false, listing }: {
       tabIndex={-1}
       className={listing ? "rounded-2xl border border-line bg-surface p-5 scroll-mt-6" : "relative mx-auto -mt-10 sm:-mt-8 max-w-4xl rounded-3xl border border-line bg-surface p-5 sm:p-8 shadow-[0_12px_36px_#123d3010] scroll-mt-6"}
     >
+      {listing?.location.trim() && (
+        <form id="ask-leia-map" onSubmit={(event) => {
+          event.preventDefault();
+          showMap("Show this property’s area", listing.location);
+        }} />
+      )}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <h2 className="font-display text-3xl">
           <span className="text-[#a15e29]">✦</span> {listing ? "Ask LEIA" : "Hi, I’m LEIA."}
@@ -231,12 +257,13 @@ export function AskLeia({ origin, consultations = false, listing }: {
               : "How can I help you find a home? Tell me the locality, budget or number of bedrooms."}
           </p>}
           <div role="log" ref={thread} className="max-h-96 overflow-auto [overflow-wrap:anywhere]">
-            {turns.map((turn, i) => (
-              <div key={i} className="py-3">
+            {turns.map((turn) => (
+              <div key={turn.id} className="py-3">
                 <p className="ml-auto w-fit max-w-[90%] rounded-2xl bg-brand text-white px-4 py-2">
                   {turn.question}
                 </p>
                 <p className="whitespace-pre-line my-3">{turn.reply}</p>
+                {turn.map && <AreaMap location={turn.map} open />}
                 {turn.properties.map((home) => (
                   <div key={home.id} className="bg-mint rounded-xl p-3 mt-2 flex flex-wrap items-center justify-between gap-3">
                     <Link prefetch={false} className="min-w-0 break-words" href={"/properties/" + encodeURIComponent(home.id)}>
@@ -253,6 +280,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
                         Request a consultation
                       </Link>
                     )}
+                    {home.location?.trim() && <AreaMap location={home.location} />}
                   </div>
                 ))}
               </div>
@@ -281,7 +309,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
             </button>
           </form>
           <div className="flex flex-wrap mt-3 gap-2">
-            {(current ? ["Price", "Area", "Facing", "Amenities", "Overview"] : ["Show all properties", "Under 50 lakhs", "East facing", "పెందుర్తి లో 2 BHK"]).map((q) => (
+            {(current ? ["Price", "Area", "Facing", "Amenities", "Overview", ...(current.location.trim() ? ["Map"] : [])] : ["Show all properties", "Under 50 lakhs", "East facing", "పెందుర్తి లో 2 BHK"]).map((q) => (
               <button
                 className="text-sm text-brand border border-line rounded-full px-3 py-2 hover:bg-mint"
                 key={q}
