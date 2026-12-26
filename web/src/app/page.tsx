@@ -1,3 +1,4 @@
+import { publicConsultationsEnabled } from "@/lib/consultations";
 import type { Metadata } from "next";
 import { Arrow } from "@/components/arrow";
 import { AskLeia } from "@/components/ask-leia";
@@ -59,7 +60,7 @@ export default function HomePage() {
           </Link>
         </div>
       </section>
-      <AskLeia origin={process.env.LEIA_API_ORIGIN || ""} />
+      <AskLeia consultations={publicConsultationsEnabled()} origin={process.env.LEIA_API_ORIGIN || ""} />
       <Suspense fallback={null}>
         <Latest />
       </Suspense>

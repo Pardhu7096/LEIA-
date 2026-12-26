@@ -24,11 +24,7 @@ export const styles = StyleSheet.create({
     gap: 8,
   },
 
-  brand: {
-    fontSize: 25,
-    fontWeight: "700",
-    color: "#294638",
-  },
+  brand: { width: 72, height: 54, borderRadius: 6 },
 
   newSearchButton: {
     paddingVertical: 10,

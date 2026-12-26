@@ -758,7 +758,7 @@ def answer_customer_search(message: str, saved: SearchFilters, user: dict, event
         event.set(route="deterministic")
         return run_search(filters, event, parsed.notes, parsed.unsupported)
 
-    if guest:
+    if guest and not inline_ai:
         return {"reply": "Try a locality, home type or budget, like “2 BHK in Pendurthi”. "
                 "You can also use the filters on Browse properties.", **same}
 
@@ -928,7 +928,15 @@ def guest_search(body: GuestSearch, request: Request, response: Response):
         raise HTTPException(422, "Enter a search.")
     # A common romanised Telugu question ending carries no filter information.
     message = re.sub(r"(?i)\s+unnaa?ya[?!.]*$", "", message)
-    return answer_customer_search(message, body.filters, {}, SearchEvent(), inline_ai=False, guest=True)
+    enabled = (os.getenv("LEIA_AI_PROVIDER") == "gemini"
+               and os.getenv("LEIA_GUEST_AI_ENABLED") == "true"
+               and ai_guard.load_settings().enabled)
+    event = SearchEvent()
+    # All anonymous searches share a single conservative model allowance.
+    result = answer_customer_search(message, body.filters, {"id": "guest"}, event,
+                                    inline_ai=enabled, guest=True)
+    response.headers["X-LEIA-Search"] = event.data.get("route") or "local"
+    return result
 
 
 @app.get("/properties")
