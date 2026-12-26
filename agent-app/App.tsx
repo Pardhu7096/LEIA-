@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -217,7 +218,12 @@ export default function App() {
             session ? { width: "100%", maxWidth: 960 } : undefined,
           ]}
         >
-          <Text style={styles.brand}>LEIA ✦</Text>
+          <Image
+            source={require("./assets/leia-header.png")}
+            style={{ width: 120, height: 90, marginBottom: 8 }}
+            resizeMode="contain"
+            accessibilityLabel="LEIA Homes"
+          />
           <Text style={styles.eyebrow}>AGENT WORKSPACE</Text>
 
           {error ? (
