@@ -1,3 +1,5 @@
+import { ContactLeia } from "./contact-leia";
+import { publicContactPhone } from "@/lib/consultations";
 import Link from "next/link";
 import { PropertyCard } from "@/components/property-card";
 import { type PropertyFilters, propertyQuery } from "@/lib/property-filters";
@@ -39,17 +41,20 @@ export async function PropertyResults({ filters }: { filters: PropertyFilters })
           ))}
           <button className="primary-action" type="submit">Try again</button>
         </form>
+        <div className="mt-4"><ContactLeia phone={publicContactPhone()} /></div>
       </div>
     );
   }
 
   const { properties } = result;
   if (!properties.length) {
+    const filtered = Array.from(propertyQuery(filters).keys()).some(key => key !== "sort");
     return (
       <div className="state-panel">
-        <h3 className="font-display text-2xl">No matching properties</h3>
-        <p role="status" className="mt-2 text-sm text-muted">Try another locality or clear your filters to see what’s available.</p>
-        <Link href="/properties" className="secondary-action mt-5">Clear filters</Link>
+        <h3 className="font-display text-2xl">{filtered ? "No matching properties" : "No properties listed yet"}</h3>
+        <p role="status" className="mt-2 text-sm text-muted">{filtered ? "Try another locality or clear your filters." : "Contact LEIA to discuss your preferred area and budget."}</p>
+        {filtered && <Link href="/properties" className="secondary-action mt-5">Clear filters</Link>}
+        <div className="mt-4"><ContactLeia phone={publicContactPhone()} /></div>
       </div>
     );
   }

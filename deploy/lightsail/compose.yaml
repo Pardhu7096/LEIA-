@@ -35,6 +35,7 @@ services:
       LEIA_ENQUIRY_RELAY_SECRET: ${LEIA_ENQUIRY_RELAY_SECRET:-}
       LEIA_ENQUIRY_INGRESS: caddy
       LEIA_PUBLIC_CONTACT_PHONE: ${LEIA_PUBLIC_CONTACT_PHONE:-}
+      LEIA_WEB_PUBLIC_SEARCH: ${LEIA_WEB_PUBLIC_SEARCH:-false}
       NODE_OPTIONS: --max-old-space-size=320
     mem_limit: 448m
     networks: [ingress]

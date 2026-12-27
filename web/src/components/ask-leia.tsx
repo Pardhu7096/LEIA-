@@ -1,4 +1,8 @@
 "use client";
+import { ContactLeia } from "./contact-leia";
+import { vizagSearch } from "@/lib/vizag-search";
+import { searchPublic } from "@/lib/search-public";
+import type { PropertyFilters } from "@/lib/property-filters";
 import { AreaMap } from "@/components/area-map";
 import { listingAnswer, type ListingFacts } from "@/lib/listing-answer";
 import { Arrow } from "@/components/arrow";
@@ -8,9 +12,11 @@ import { useRef, useState, type FormEvent } from "react";
 import { formatPrice } from "@/lib/property-display";
 
 type Match = { id: string; title: string; price: number | null; location: string };
-type Turn = { id: number; question: string; reply: string; properties: Match[]; map?: string };
+type Turn = { id: number; question: string; reply: string; properties: Match[]; more?: string; map?: string };
 
-export function AskLeia({ origin, consultations = false, listing }: {
+export function AskLeia({ phone = null, publicSearch = false, origin, consultations = false, listing }: {
+  phone?: string | null;
+  publicSearch?: boolean;
   origin: string;
   consultations?: boolean;
   listing?: ListingFacts;
@@ -25,7 +31,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
   const [busy, setBusy] = useState(false);
   const token = useRef("");
   const conversation = useRef("");
-  const filters = useRef({});
+  const filters = useRef<PropertyFilters>({});
   const input = useRef<HTMLInputElement>(null);
   const thread = useRef<HTMLDivElement>(null);
   const signed = mode === "member";
@@ -129,6 +135,15 @@ export function AskLeia({ origin, consultations = false, listing }: {
       if (current) {
         const reply = listingAnswer(message, current);
         addTurn({ question: message, reply, properties: [] });
+      } else if (publicSearch) {
+        const parsed = vizagSearch(message, filters.current);
+        if (!parsed) {
+          addTurn({question: message, reply: "Try a search like “2 BHK in Vepagunta under 50 lakhs” or use Browse for more filters.", properties: []});
+        } else {
+          const result = await searchPublic(parsed);
+          filters.current = parsed;
+          addTurn({question: message, ...result});
+        }
       } else {
         if (signed && !conversation.current) {
           conversation.current = (await post("/conversations", {}, token.current)).id;
@@ -182,7 +197,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
               {current ? "Clear chat" : "New search"}
             </button>
           )}
-          {(!current || signed) && <button
+          {!publicSearch && (!current || signed) && <button
             disabled={busy}
             onClick={() => {
               setError("");
@@ -254,7 +269,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
           ) : <p className="mt-2 text-muted">
             {signed
               ? "Your conversation is saved. Ask about a home or compare results."
-              : "How can I help you find a home? Tell me the locality, budget or number of bedrooms."}
+              : "Search by locality, budget or bedrooms. Try “Vepagunta lo 50 lakhs lopu 2 BHK”."}
           </p>}
           <div role="log" ref={thread} className="max-h-96 overflow-auto [overflow-wrap:anywhere]">
             {turns.map((turn) => (
@@ -263,6 +278,7 @@ export function AskLeia({ origin, consultations = false, listing }: {
                   {turn.question}
                 </p>
                 <p className="whitespace-pre-line my-3">{turn.reply}</p>
+                {turn.more && <Link className="underline text-brand" href={turn.more}>View all matches</Link>}
                 {turn.map && <AreaMap location={turn.map} open />}
                 {turn.properties.map((home) => (
                   <div key={home.id} className="bg-mint rounded-xl p-3 mt-2 flex flex-wrap items-center justify-between gap-3">
@@ -321,6 +337,12 @@ export function AskLeia({ origin, consultations = false, listing }: {
             ))}
           </div>
         </>
+      )}
+      {publicSearch && !current && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+          <p className="text-sm text-muted">Want help finding a home or arranging a visit?</p>
+          <ContactLeia phone={phone} />
+        </div>
       )}
       {busy && (
         <p role="status" className="mt-3">
