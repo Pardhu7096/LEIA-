@@ -107,6 +107,8 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
             )}
           </aside>
           <AskLeia
+            phone={publicContactPhone()}
+            publicSearch={process.env.LEIA_WEB_PUBLIC_SEARCH === "true"}
             key={property.id}
             origin={process.env.LEIA_API_ORIGIN || ""}
             consultations={consultationsEnabled}

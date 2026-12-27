@@ -1,4 +1,4 @@
-import { publicConsultationsEnabled } from "@/lib/consultations";
+import { publicContactPhone, publicConsultationsEnabled } from "@/lib/consultations";
 import type { Metadata } from "next";
 import { Arrow } from "@/components/arrow";
 import { AskLeia } from "@/components/ask-leia";
@@ -27,7 +27,11 @@ const categories = [
 
 async function Latest() {
   const result = await getPublicProperties({ sort: "newest" });
-  if (result.status !== "ready" || !result.properties.length) return null;
+  if (result.status !== "ready" || !result.properties.length) return (
+    <p role="status" className="mt-6 text-center text-sm text-muted">
+      {result.status === "ready" ? "No properties are listed yet. Contact LEIA for availability in your area." : "Listings are temporarily unavailable. Please try again shortly."}
+    </p>
+  );
   return (
     <section className="mt-12">
       <h2 className="font-display text-3xl mb-5">Latest in Vizag</h2>
@@ -60,7 +64,7 @@ export default function HomePage() {
           </Link>
         </div>
       </section>
-      <AskLeia consultations={publicConsultationsEnabled()} origin={process.env.LEIA_API_ORIGIN || ""} />
+      <AskLeia phone={publicContactPhone()} publicSearch={process.env.LEIA_WEB_PUBLIC_SEARCH === "true"} consultations={publicConsultationsEnabled()} origin={process.env.LEIA_API_ORIGIN || ""} />
       <Suspense fallback={null}>
         <Latest />
       </Suspense>

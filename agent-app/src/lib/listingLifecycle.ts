@@ -42,6 +42,17 @@ export function reopenRequest(property: Pick<Listing, "id" | "version">, reason:
     { version: property.version, reason: clean });
 }
 
+// Admin "Return to draft" (migration 021): a submitted listing goes back to its agent.
+export const RETURN_NOTE =
+  "The agent who created this listing sees your reason, corrects the draft and submits it again. " +
+  "Nothing is published and nothing is deleted.";
+
+export function returnRequest(property: Pick<Listing, "id" | "version">, reason: string) {
+  const clean = checkedReason(reason, "Price does not match the owner document");
+  return postJson(`/staff/properties/${encodeURIComponent(property.id)}/return-to-draft`,
+    { version: property.version, reason: clean });
+}
+
 // Availability (migration 018). A listing is one sellable unit, so availability is per listing.
 export type Availability = "available" | "sold" | "withdrawn";
 

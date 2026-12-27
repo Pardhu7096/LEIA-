@@ -50,6 +50,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <div className="page-width flex flex-wrap items-center justify-between gap-x-8 gap-y-2 py-6 text-sm text-muted">
             <Image src={badge} alt="LEIA AI Real Estate Assistant — Dream, Explore, Own" unoptimized width={144} height={144} className="rounded-full" />
             <span>Properties in Visakhapatnam</span>
+            <a href="https://leiahomes.in/privacy-policy" className="underline underline-offset-4">Privacy policy</a>
             <Link href="/account-deletion" className="underline underline-offset-4">
               Delete your LEIA account
             </Link>

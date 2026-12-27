@@ -1,5 +1,9 @@
+import asyncio
 import re
+import time
+from contextlib import contextmanager
 from io import BytesIO
+from threading import BoundedSemaphore
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -19,21 +23,80 @@ GALLERY_LIMIT = 60
 NO_CACHE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
+# A 34-megapixel image needs about 136 MB once decoded and the API container has 512 MB, so one
+# image is decoded at a time. Only a few uploads may hold their compressed bytes in memory; others
+# wait before their bytes are read, and are asked to retry if their turn does not come.
+DECODE_WAIT_SECONDS = 30
+UPLOAD_WAIT_SECONDS = 20
+decode_slot = BoundedSemaphore(1)
+upload_slots = BoundedSemaphore(4)
+MAX_PIXELS = 34_000_000
+# WebP decoding keeps about four full-size copies (some 15 bytes a pixel), so a single WebP near
+# MAX_PIXELS would exceed the container's memory by itself.
+MAX_WEBP_PIXELS = 17_000_000
+ROTATED = {5, 6, 7, 8}  # EXIF orientations that swap width and height
+
+
+def busy():
+    return HTTPException(503, "LEIA is processing other photos. Try again in a few seconds.",
+                         headers={**NO_CACHE, "Retry-After": "5"})
+
+
+@contextmanager
+def held(slot, timeout):
+    if not slot.acquire(timeout=timeout):
+        raise busy()
+    try:
+        yield
+    finally:
+        slot.release()
+
+
 def prepare_image(data, kind):
     """Decode and re-encode a single still image without uploaded metadata."""
+    with held(decode_slot, DECODE_WAIT_SECONDS):
+        return decode_image(data, kind)
+
+
+def opaque_thumbnail(image, box):
+    """Shrink one colour at a time, ignoring transparency, instead of copying the full-size image."""
+    colours = []
+    for index in range(3):
+        colour = image.getchannel(index)
+        colour.thumbnail(box)
+        colours.append(colour)
+    small = Image.merge("RGB", colours)
+    small.getexif().update(image.getexif())  # the orientation still has to be applied
+    return small
+
+
+def decode_image(data, kind):
     try:
-        with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as source:
-            if source.width * source.height > 34_000_000:
+        with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as image:
+            pixels = image.width * image.height
+            if pixels > MAX_PIXELS:
                 raise HTTPException(422, "Image resolution is too large.")
-            if getattr(source, "is_animated", False):
+            if image.format == "WEBP" and pixels > MAX_WEBP_PIXELS:
+                raise HTTPException(422, "This WebP image is too large. Save it as JPEG and upload it again.")
+            if getattr(image, "is_animated", False):
                 raise HTTPException(422, "Choose a still image.")
-            image = ImageOps.exif_transpose(source).convert("RGB")
+            rotated = image.getexif().get(0x0112) in ROTATED
+            width, height = (image.height, image.width) if rotated else image.size
+            box = (1600, 1600)
             if kind == "panorama":
-                if image.width != image.height * 2 or image.width < 1024:
+                if width != height * 2 or width < 1024:
                     raise HTTPException(422, "Use a 2:1 equirectangular panorama at least 1024 pixels wide.")
-                image.thumbnail((4096, 2048))
-            else:
-                image.thumbnail((1600, 1600))
+                box = (2048, 4096) if rotated else (4096, 2048)
+            if image.mode == "RGBA":
+                image = opaque_thumbnail(image, box)
+            elif image.mode not in ("RGB", "L", "CMYK"):
+                image = image.convert("RGB")
+            # Shrink before any other step, so no later step copies the full-size image. For JPEG
+            # this also decodes at reduced scale, never below twice the final size.
+            image.thumbnail(box)
+            ImageOps.exif_transpose(image, in_place=True)
+            if image.mode != "RGB":
+                image = image.convert("RGB")
             output = BytesIO()
             image.save(output, format="JPEG", quality=88)
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
@@ -87,12 +150,20 @@ def change_media(property_id, kind, version, user, content):
 
 
 async def read_image(request, kind):
-    data = bytearray()
-    async for chunk in request.stream():
-        if len(data) + len(chunk) > LIMITS[kind]:
-            raise HTTPException(413, "The image exceeds the upload size limit.")
-        data.extend(chunk)
-    return await run_in_threadpool(prepare_image, data, kind)
+    deadline = time.monotonic() + UPLOAD_WAIT_SECONDS
+    while not upload_slots.acquire(blocking=False):
+        if time.monotonic() >= deadline:
+            raise busy()
+        await asyncio.sleep(0.1)
+    try:
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > LIMITS[kind]:
+                raise HTTPException(413, "The image exceeds the upload size limit.")
+            data.extend(chunk)
+        return await run_in_threadpool(prepare_image, data, kind)
+    finally:
+        upload_slots.release()
 
 
 @router.put("/staff/properties/{property_id}/media/{kind}")
@@ -253,7 +324,9 @@ def staff_room_panoramas(property_id: UUID, response: Response, user=Depends(req
     return photos
 
 
-@router.put("/staff/properties/{property_id}/panoramas/{room}")
+# ":path" because room names may contain a slash ("Hall / Living room"): the server decodes %2F
+# before routing. Installed Agent CRM apps already send the name this way.
+@router.put("/staff/properties/{property_id}/panoramas/{room:path}")
 async def upload_room_panorama(property_id: UUID, room: str, version: Version, request: Request,
                                response: Response, user=Depends(require_staff)):
     room = " ".join(room.split())
@@ -283,7 +356,7 @@ async def upload_room_panorama(property_id: UUID, room: str, version: Version, r
     return await run_in_threadpool(save)
 
 
-@router.delete("/staff/properties/{property_id}/panoramas/{room}")
+@router.delete("/staff/properties/{property_id}/panoramas/{room:path}")
 def delete_room_panorama(property_id: UUID, room: str, version: Version, response: Response,
                          user=Depends(require_staff)):
     response.headers.update(NO_CACHE)

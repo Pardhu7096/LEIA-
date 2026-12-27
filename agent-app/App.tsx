@@ -11,6 +11,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import PropertyWorkspace from "./src/components/propertyWorkspace";
 import { createStaffSession, restoreStaffSession } from "./src/lib/staffSession";
 import { styles } from "./src/styles/auth.styles";
@@ -67,6 +68,16 @@ function isStaffUser(value: unknown): value is StaffUser {
 }
 
 export default function App() {
+  return (
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.screen}>
+        <AgentWorkspace />
+      </SafeAreaView>
+    </SafeAreaProvider>
+  );
+}
+
+function AgentWorkspace() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState<StaffSession | null>(null);

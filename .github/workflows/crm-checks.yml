@@ -3,7 +3,7 @@ on:
   push:
     paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', 'deploy/lightsail/**', '.github/workflows/crm-checks.yml', '.github/workflows/lightsail-checks.yml']
   pull_request:
-    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', '.github/workflows/crm-checks.yml']
+    paths: ['agent-app/**', 'backend/**', 'frontend/**', 'web/**', 'deploy/lightsail/**', '.github/workflows/crm-checks.yml']
 permissions:
   contents: read
 jobs:
@@ -88,6 +88,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r backend/requirements-test.txt
       - run: python -m pytest backend/tests/test_crm.py backend/tests/test_customer_session.py -q
+      # Upload memory bounds, and the production Compose origins the website depends on (no database).
+      - run: python -m pytest backend/tests/test_image_memory.py backend/tests/test_production_origins.py -q
       - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_deletion_test;'
       - run: python -m pytest backend/tests/test_account_deletion.py backend/tests/test_deletion_ledger.py -q
         env:
@@ -128,7 +130,7 @@ jobs:
       - run: python -m pytest backend/tests/test_builder_fields.py -q
         env:
           TEST_DATABASE_URL: postgresql://postgres:crm-test-only@localhost:5432/leia_builder_test
-      # Admin "Reopen for edits" lifecycle (migration 017).
+      # Admin "Reopen for edits" and "Return to draft" lifecycle (migrations 017 and 021).
       - run: psql postgresql://postgres:crm-test-only@localhost:5432/crm_test -c 'CREATE DATABASE leia_reopen_test;'
       - run: python -m pytest backend/tests/test_property_reopen.py -q
         env:

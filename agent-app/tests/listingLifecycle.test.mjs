@@ -7,6 +7,8 @@ import {
   normalizeReason,
   REOPEN_WARNING,
   reopenRequest,
+  RETURN_NOTE,
+  returnRequest,
 } from "../src/lib/listingLifecycle.ts";
 
 test("only admins see Reopen for edits, and only on approved listings", () => {
@@ -56,4 +58,14 @@ test("availability requests carry version, target and a cleaned reason", () => {
   assert.equal(path, "/staff/properties/p%201/availability");
   assert.deepEqual(JSON.parse(init.body), { version: 4, availability: "sold", reason: "Owner sold it" });
   assert.throws(() => availabilityRequest({ id: "x", version: 1 }, "available", " "), /reason/);
+});
+
+test("returning a submitted listing sends its version and a required, cleaned reason", () => {
+  const { path, init } = returnRequest({ id: "a b/c", version: 4 }, "  Price does   not match ");
+  assert.equal(path, "/staff/properties/a%20b%2Fc/return-to-draft");
+  assert.equal(init.method, "POST");
+  assert.deepEqual(JSON.parse(init.body), { version: 4, reason: "Price does not match" });
+  for (const reason of ["", "  ", "ab"]) assert.throws(() => returnRequest({ id: "x", version: 1 }, reason), /reason/);
+  assert.throws(() => returnRequest({ id: "x", version: 1 }, "x".repeat(501)), /500/);
+  assert.match(RETURN_NOTE, /agent .* sees your reason/);
 });
