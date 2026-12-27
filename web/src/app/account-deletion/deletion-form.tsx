@@ -1,9 +1,11 @@
 "use client";
 
+import { useAccount } from "@/components/customer-account";
 import { useRef, useState, type FormEvent } from "react";
 import { requestAccountDeletion } from "@/lib/account-deletion-action";
 
 export function DeletionForm() {
+  const {user,forget} = useAccount();
   const receipt = useRef<{ email: string; id: string } | null>(null);
   const submitting = useRef(false);
   const [pending, setPending] = useState(false);
@@ -20,7 +22,9 @@ export function DeletionForm() {
     setResult(null);
     try {
       if (receipt.current?.email !== email) receipt.current = { email, id: crypto.randomUUID() };
-      setResult(await requestAccountDeletion(fields, receipt.current.id));
+      const response = await requestAccountDeletion(fields, receipt.current.id);
+      if (response.ok && user?.email.toLowerCase() === email) forget();
+      setResult(response);
     } catch {
       setResult({ ok: false, message: "Could not confirm deletion. Try again on this page." });
     } finally {
