@@ -1,3 +1,4 @@
+import { AccountNav, AccountProvider } from "@/components/customer-account";
 import { AskLink } from "@/components/ask-link";
 import Image from "next/image";
 import brand from "./leia-header.png";
@@ -23,8 +24,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         >
           Skip to content
         </a>
+        <AccountProvider>
         <header className="border-b border-line bg-paper">
-          <div className="page-width flex min-h-[4.75rem] items-center justify-between gap-4">
+          <div className="page-width grid grid-cols-[auto_1fr] items-center gap-y-1 py-2 sm:flex sm:min-h-[4.75rem] sm:justify-between sm:gap-4">
             <Link
               href="/"
               aria-label="LEIA home"
@@ -32,7 +34,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             >
               <Image src={brand} alt="LEIA" unoptimized className="h-12 w-16 rounded-md sm:h-[60px] sm:w-20" />
             </Link>
-            <nav aria-label="Main navigation" className="flex items-center gap-3 sm:gap-7">
+            <nav aria-label="Main navigation" className="col-span-2 row-start-2 flex items-center justify-between gap-3 border-t border-line pt-1 sm:border-none sm:pt-0 sm:ml-auto sm:gap-7">
               <AskLink />
               <Link href="/properties" className="secondary-action min-h-10 px-4 py-2 sm:px-5">
                 Browse <span className="hidden sm:inline">properties</span>{" "}
@@ -40,6 +42,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
                   <Arrow />
                 </span>
               </Link>
+            </nav>
+            <nav aria-label="Customer account" className="col-start-2 row-start-1 flex items-center justify-end gap-4 sm:ml-4">
+              <AccountNav />
             </nav>
           </div>
         </header>
@@ -56,6 +61,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             </Link>
           </div>
         </footer>
+        </AccountProvider>
       </body>
     </html>
   );
