@@ -7,11 +7,11 @@ from urllib.parse import urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request as APIRequest, Response
 
 from auth import get_current_user
 from database import get_connection
-from rate_limits import limit_maps
+from rate_limits import consume, limit_maps
 
 
 router = APIRouter(
@@ -447,4 +447,69 @@ def nearby_places(
             category,
             api_key,
         ),
+    }
+
+
+@router.get("/{property_id}/nearby-public")
+def public_nearby_places(
+    property_id: UUID,
+    category: Category,
+    request: APIRequest,
+    response: Response,
+):
+    """Opt-in public discovery; never return the private property pin.
+
+    One explicit category request can make at most one Places API call.
+    The global 24-hour bucket counts attempts, including upstream errors.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    if os.getenv("LEIA_PUBLIC_NEARBY_ENABLED", "false").lower() != "true":
+        raise HTTPException(503, "Nearby places are temporarily unavailable.")
+    api_key = os.getenv("LEIA_PUBLIC_GOOGLE_PLACES_API_KEY", "").strip()
+    try:
+        daily_cap = int(os.getenv("LEIA_PUBLIC_NEARBY_DAILY_LIMIT", "100"))
+        if not 1 <= daily_cap <= 1000:
+            raise ValueError("Invalid quota")
+    except ValueError:
+        raise HTTPException(503, "Nearby places are temporarily unavailable.") from None
+    if not api_key:
+        raise HTTPException(503, "Nearby places are temporarily unavailable.")
+
+    # Uvicorn trusts forwarded client addresses only from the configured ingress.
+    # Do not consume caller-supplied forwarding headers here.
+    client = request.client.host if request.client else "unknown"
+    consume("nearby-public-client-minute", client, 8, 60,
+            ("nearby-public-client-day", client, 25, 86400))
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT latitude, longitude
+                FROM public.properties
+                WHERE id = %s
+                  AND status = 'approved'
+                  AND availability = 'available';
+                """,
+                (property_id,),
+            )
+            pin = cursor.fetchone()
+
+    if pin is None:
+        raise HTTPException(404, "This listing is no longer available.")
+    try:
+        latitude = float(pin["latitude"])
+        longitude = float(pin["longitude"])
+    except (TypeError, ValueError, OverflowError):
+        return {"status": "missing_pin", "places": []}
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return {"status": "missing_pin", "places": []}
+
+    # Shared database counters fail closed. Reserve the paid call before reaching
+    # Google; no quota refund on errors and no automatic retry.
+    consume("nearby-public-global-minute", "all", 15, 60,
+            ("nearby-public-global-day", "all", daily_cap, 86400))
+    return {
+        "status": "ready",
+        "places": find_places(latitude, longitude, category, api_key),
     }

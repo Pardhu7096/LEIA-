@@ -18,6 +18,7 @@ dotenv.load_dotenv = lambda *args, **kwargs: False
 for name in (
     "DATABASE_URL", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD",
     "GOOGLE_PLACES_API_KEY", "GOOGLE_ROUTES_API_KEY",
+    "LEIA_PUBLIC_GOOGLE_PLACES_API_KEY", "LEIA_PUBLIC_NEARBY_ENABLED", "LEIA_PUBLIC_NEARBY_DAILY_LIMIT",
 ):
     os.environ.pop(name, None)
 

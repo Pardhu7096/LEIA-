@@ -213,6 +213,7 @@ export function AskLeia({ phone = null, publicSearch = false, origin, consultati
           >
             {signed ? "Sign out" : mode === "guest" ? "Sign in" : "Back to search"}
           </button>}
+          {current && <a href="#nearby-places" className="underline">Nearby places</a>}
         </div>
       </div>
       {mode === "login" || mode === "register" ? (
