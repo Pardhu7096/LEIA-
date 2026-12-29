@@ -69,7 +69,7 @@ export function NearbyPlaces({ propertyId, origin }: { propertyId: string; origi
               </li>
             ))}
           </ul>
-          <p className="text-xs text-muted">Directions start from your location, not the property's private pin.</p>
+          <p className="text-xs text-muted">Directions start from your location, not the property’s private pin.</p>
         </div>
       )}
     </section>
