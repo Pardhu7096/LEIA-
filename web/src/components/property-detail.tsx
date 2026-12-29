@@ -4,6 +4,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { ConsultationForm } from "@/components/consultation-form";
 import { publicConsultationsEnabled, publicContactPhone } from "@/lib/consultations";
+import { NearbyPlaces } from "@/components/nearby-places";
 import { PropertyPanorama } from "@/components/property-panorama";
 import { PropertyShare } from "@/components/property-share";
 import { facingDirections, propertyTypes } from "@/lib/property-filters";
@@ -129,6 +130,7 @@ export function PropertyDetail({ property }: { property: PublicPropertyDetail })
         <div className="grid min-w-0 gap-6 lg:col-start-1 lg:row-start-1">
           <PropertyGallery property={property} />
           <PropertyPanorama key={property.id} propertyId={property.id} />
+          <NearbyPlaces key={`nearby-${property.id}`} propertyId={property.id} origin={process.env.LEIA_API_ORIGIN || ""} />
 
           {consultationsEnabled && (
             <ConsultationForm propertyId={property.id} propertyTitle={property.title} requestId={randomUUID()} />

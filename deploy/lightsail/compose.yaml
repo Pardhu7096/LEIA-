@@ -58,6 +58,10 @@ services:
       LEIA_AUTH_ORIGINS: ${LEIA_API_ORIGIN:?Set the public API origin},https://${LEIA_WEB_HOST:?Set the web hostname}
       LEIA_DB_POOL_MAX_SIZE: '5'
       LEIA_AI_ENABLED: 'false'
+      # Public nearby discovery is opt-in; secrets are server-side only.
+      LEIA_PUBLIC_NEARBY_ENABLED: ${LEIA_PUBLIC_NEARBY_ENABLED:-false}
+      LEIA_PUBLIC_NEARBY_DAILY_LIMIT: ${LEIA_PUBLIC_NEARBY_DAILY_LIMIT:-100}
+      LEIA_PUBLIC_GOOGLE_PLACES_API_KEY: ${LEIA_PUBLIC_GOOGLE_PLACES_API_KEY:-}
       GROQ_API_KEY: disabled-by-launch-configuration
       STUDIO_ENVIRONMENT: production
       STUDIO_ALLOW_PAID: '0'
