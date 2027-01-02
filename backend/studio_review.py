@@ -99,7 +99,13 @@ RENDER_FIELDS = sql.SQL("""
     r.bytes, r.voice_provider, r.narration_chars, r.narration_cost_micro_inr, r.duration_ms,
     r.error, r.started_at, r.finished_at, r.reviewed_at, r.review_note,
     r.qc ->> 'verdict' AS qc_verdict, (r.qc ->> 'passed')::boolean AS qc_passed,
-    (r.qc ->> 'publishable')::boolean AS publishable, (r.qc ->> 'timeline_seconds')::float AS seconds,
+    -- Publishable only if this renderer recorded that it left the banner out for a verified
+    -- listing. Reels made before migration 022 have no such record and never qualify.
+    (coalesce((r.qc ->> 'publishable')::boolean, FALSE) AND (r.qc -> 'banner') = 'false'::jsonb
+        AND (r.qc -> 'publication_block') = 'null'::jsonb) IS TRUE AS publishable,
+    (coalesce((r.qc ->> 'banner')::boolean, FALSE)
+        OR coalesce(r.qc ->> 'verdict', '') LIKE 'INTERNAL TEST ONLY: uses placeholder%%') AS has_banner,
+    (r.qc ->> 'timeline_seconds')::float AS seconds,
     r.purged_at IS NOT NULL AS purged""")
 
 
@@ -140,9 +146,12 @@ def eligibility(cursor, render) -> str | None:
 
 
 def _unverified(cursor, render, snapshot) -> str | None:
-    """A reel rendered as publishable (no banner) needs a listing that is verified right now."""
-    if not render["publishable"]:
+    """A reel without the banner needs a listing that is verified right now, and must have been
+    rendered under that check: older reels are refused even if the listing is confirmed later."""
+    if render["status"] != "succeeded" or render["has_banner"]:
         return None
+    if not render["publishable"]:
+        return "This reel was made before listings were verified. Render it again."
     problem = publication_problem(cursor, render["property_id"], render["property_version"], snapshot)
     return f"This reel cannot be published: {problem}." if problem else None
 
@@ -166,7 +175,7 @@ def list_renders(job_id: UUID, response: Response, user=Depends(require_staff)):
                        WHERE r.job_id = %s AND {} ORDER BY r.attempt_no DESC;""").format(
                 RENDER_FIELDS, condition),
             (job_id, *params)).fetchall()
-        if any(row["publishable"] for row in rows):
+        if rows:
             snapshot = cursor.execute("SELECT property_snapshot AS s FROM public.marketing_jobs WHERE id = %s;",
                                       (job_id,)).fetchone()["s"]
             for row in rows:
@@ -184,7 +193,13 @@ def _verification_state(cursor, job) -> dict:
             **(found or {"evidence": None, "verified_at": None, "verified_by": None})}
 
 
-def _verification_job(cursor, job_id):
+def _verification_job(cursor, job_id, *, lock=False):
+    """With ``lock``, confirming and withdrawing wait for a running approval or render commit of
+    this job, and the other way round. Listing first, then job: the order the CRM uses."""
+    if lock:
+        cursor.execute("""SELECT p.id FROM public.properties AS p JOIN public.marketing_jobs AS j
+                          ON j.property_id = p.id WHERE j.id = %s FOR SHARE OF p;""", (job_id,))
+        _job_for_update(cursor, job_id)
     job = cursor.execute("""SELECT id, property_id, property_version, property_snapshot
                             FROM public.marketing_jobs WHERE id = %s;""", (job_id,)).fetchone()
     if job is None:
@@ -204,7 +219,7 @@ def verify_listing(job_id: UUID, payload: VerifyListing, response: Response, use
     """An admin confirms this approved listing version is real. Fictional data is always refused."""
     response.headers.update(NO_STORE)
     with get_connection() as connection, connection.cursor() as cursor:
-        job = _verification_job(cursor, job_id)
+        job = _verification_job(cursor, job_id, lock=True)
         problem = (listing_problem(cursor, job["property_id"], job["property_version"])
                    or unconfirmable_problem(cursor, job["property_id"], job["property_snapshot"]))
         if problem:
@@ -226,7 +241,7 @@ def revoke_verification(job_id: UUID, response: Response, user=Depends(require_a
     """Takes effect at once: reels without the banner can no longer be approved or opened."""
     response.headers.update(NO_STORE)
     with get_connection() as connection, connection.cursor() as cursor:
-        job = _verification_job(cursor, job_id)
+        job = _verification_job(cursor, job_id, lock=True)
         if cursor.execute("SELECT to_regclass('public.studio_listing_verifications') AS t;").fetchone()["t"]:
             cursor.execute(
                 """UPDATE public.studio_listing_verifications SET revoked_at = clock_timestamp(), revoked_by = %s
@@ -256,6 +271,10 @@ def approve_render(render_id: UUID, payload: Approve, response: Response, user=D
         job = _job_for_update(cursor, peek["job_id"])  # serialises all review actions on this job
         render = render_row(cursor, render_id, user, lock=True)
         if render["review_status"] == "approved":
+            # A repeat is harmless, but must not report success for a reel that may no longer be used.
+            problem = eligibility(cursor, render)
+            if problem:
+                raise HTTPException(409, problem)
             return {"render": public(render), "job": read_job(cursor, job["id"], user), "changed": False}
         if job["version"] != payload.version:
             raise HTTPException(409, "This marketing job changed. Refresh it and try again.")

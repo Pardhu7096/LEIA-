@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -23,6 +24,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("JWT_SECRET", "isolated-test-secret-never-use-in-production-12345")
@@ -275,7 +277,8 @@ def fake_render(monkeypatch):
         output = run_dir / "reel.mp4"
         output.write_bytes(b"fake-reel-" + uuid4().bytes)
         output.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nx\n", encoding="utf-8")
-        report = {"passed": True, "publishable": not test_assets and blocked is None, "checks": [],
+        report = {"passed": True, "publishable": not test_assets and blocked is None,
+                  "banner": test_assets or blocked is not None, "publication_block": blocked, "checks": [],
                   "verdict": "INTERNAL TEST ONLY" if test_assets else "ok", "timeline_seconds": 24.5}
         return RenderResult(output, output.with_suffix(".srt"), build_script(snapshot), report, {},
                             provider.name, 225, 0)
@@ -1066,3 +1069,152 @@ def test_demo_seed_refuses_owner_os_ports(monkeypatch, port):
         studio_demo.check_target()
     monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55650/leia_studio_demo")
     studio_demo.check_target()
+
+
+def clean_reel(database, http, storage, official, real_listing):
+    """A reel made without the banner for a confirmed listing, waiting for review."""
+    _, admin, _, job = real_listing
+    assert http.put(verify_url(job), json=CONFIRM, headers=headers(admin)).status_code == 200
+    claim, outcome = render_once(database, storage, official, job["id"])
+    assert outcome == "awaiting_review"
+    return admin, job_row(database, job["id"]), claim.attempt_id
+
+
+def approve(http, admin, render_id, version):
+    return http.post(f"/staff/marketing/renders/{render_id}/approve", json={"version": version},
+                     headers=headers(admin))
+
+
+def test_repeat_approval_after_withdrawal_is_refused(database, http, storage, official, fake_render, real_listing):
+    admin, job, render_id = clean_reel(database, http, storage, official, real_listing)
+    assert approve(http, admin, render_id, job["version"]).status_code == 200
+    again = approve(http, admin, render_id, job["version"])
+    assert again.status_code == 200 and again.json()["changed"] is False
+    http.delete(verify_url(job), headers=headers(admin))
+    for _ in range(2):
+        refused = approve(http, admin, render_id, job["version"])
+        assert refused.status_code == 409 and "cannot be published" in refused.text
+    http.put(verify_url(job), json=CONFIRM, headers=headers(admin))
+    assert approve(http, admin, render_id, job["version"]).status_code == 200
+
+
+def wait_until_blocked(database):
+    """Until another session waits for a lock in this database."""
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with database() as connection:
+            if connection.execute("SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() "
+                                  "AND wait_event_type = 'Lock'").fetchone()["n"]:
+                return
+        time.sleep(0.02)
+    pytest.fail("No session waited for a lock")
+
+
+@pytest.mark.parametrize("first", ["withdraw", "approve"])
+def test_withdrawal_and_approval_are_serialised(database, http, storage, official, fake_render, real_listing,
+                                                monkeypatch, first):
+    """Hold the first request open inside its transaction: the second must wait, then see its result."""
+    admin, job, render_id = clean_reel(database, http, storage, official, real_listing)
+    inside, release, results = threading.Event(), threading.Event(), {}
+
+    # Pause after the withdrawal was written, or after the approval passed its check.
+    name = "_verification_state" if first == "withdraw" else "_approved_render"
+    original = getattr(studio_review, name)
+
+    def paused(*args):
+        result = original(*args)
+        if not inside.is_set():
+            inside.set()
+            assert release.wait(30)
+        return result
+
+    monkeypatch.setattr(studio_review, name, paused)
+
+    def withdraw():
+        results["withdraw"] = http.delete(verify_url(job), headers=headers(admin))
+
+    def approving():
+        results["approve"] = approve(http, admin, render_id, job["version"])
+
+    order = (withdraw, approving) if first == "withdraw" else (approving, withdraw)
+    threads = [threading.Thread(target=target) for target in order]
+    threads[0].start()
+    assert inside.wait(30)
+    threads[1].start()
+    try:
+        wait_until_blocked(database)
+    finally:
+        release.set()
+    for thread in threads:
+        thread.join(30)
+    assert results["withdraw"].status_code == 200
+    status = render_row(database, render_id)["review_status"]
+    if first == "withdraw":
+        assert results["approve"].status_code == 409 and status == "pending_review"
+    else:
+        assert results["approve"].status_code == 200 and status == "approved"
+    # Whoever was first, the reel cannot be used once both are done.
+    assert link(http, admin, render_id, "download").status_code == 409
+    assert approve(http, admin, render_id, job["version"]).status_code == 409
+
+
+def test_simultaneous_withdrawal_and_approval_never_leave_a_usable_reel(database, http, storage, official,
+                                                                        fake_render, real_listing):
+    admin, job, render_id = clean_reel(database, http, storage, official, real_listing)
+    barrier, codes = threading.Barrier(6), []
+
+    def go(call):
+        barrier.wait()
+        codes.append(call().status_code)
+
+    calls = ([lambda: http.delete(verify_url(job), headers=headers(admin))] * 2
+             + [lambda: approve(http, admin, render_id, job["version"])] * 4)
+    threads = [threading.Thread(target=go, args=(call,)) for call in calls]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert len(codes) == 6 and set(codes) <= {200, 409}  # no deadlock, no server error
+    assert link(http, admin, render_id).status_code == 409
+    listed = http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(admin)).json()
+    assert listed[0]["publishable"] is False
+
+
+LEGACY = {"passed": True, "publishable": True, "checks": [], "verdict": "Automated checks passed; needs human review"}
+
+
+@pytest.mark.parametrize("qc", [
+    LEGACY,
+    {**LEGACY, "publishable": False, "verdict": "INTERNAL TEST ONLY: silent test voice"},  # had no banner either
+    {**LEGACY, "publication_block": None},
+    {**LEGACY, "banner": None, "publication_block": None},
+])
+def test_older_reels_without_the_banner_are_never_usable(database, http, storage, official, fake_render,
+                                                         real_listing, qc):
+    """Made before the safeguard: refused even after the listing is confirmed, until rendered again."""
+    admin, job, render_id = clean_reel(database, http, storage, official, real_listing)
+    opened = link(http, admin, render_id).json()["url"]
+    with database() as connection:
+        connection.execute("UPDATE marketing_renders SET qc = %s WHERE id = %s", (Jsonb(qc), render_id))
+    assert http.get(verify_url(job), headers=headers(admin)).json()["verified"] is True
+    listed = http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(admin)).json()[0]
+    assert listed["publishable"] is False and "Render it again" in listed["qc_verdict"]
+    assert approve(http, admin, render_id, job["version"]).status_code == 409
+    assert link(http, admin, render_id, "download").status_code == 409
+    assert http.get(opened).status_code == 404
+    with database() as connection:  # approved before the upgrade
+        connection.execute("UPDATE marketing_renders SET review_status = 'approved' WHERE id = %s", (render_id,))
+    assert approve(http, admin, render_id, job["version"]).status_code == 409
+    assert link(http, admin, render_id, "download").status_code == 409
+
+
+def test_older_placeholder_reels_still_open_as_internal_tests(database, http, storage, settings, fake_render,
+                                                              quiet_queue):
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, _, render_id = rendered_job(database, http, storage, settings, agent, admin)
+    old = {"passed": True, "publishable": False, "checks": [],
+           "verdict": "INTERNAL TEST ONLY: uses placeholder logo/footage, never publish"}
+    with database() as connection:
+        connection.execute("UPDATE marketing_renders SET qc = %s WHERE id = %s", (Jsonb(old), render_id))
+    opened = link(http, admin, render_id, "download")
+    assert opened.status_code == 200 and opened.json()["filename"].startswith("INTERNAL-TEST-")

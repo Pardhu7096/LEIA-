@@ -112,6 +112,12 @@ invented listing is false if an admin confirms it.
 
 After confirming, render again: a reel made before keeps its banner.
 
+Every reel that is not publishable has the banner, and QC records `banner`. Reels made before
+this safeguard have no such record. Older placeholder reels still open as internal tests. Any
+other older reel cannot be approved, opened or downloaded, even if the listing is confirmed
+later: render it again. Repeating an approval re-checks the listing. Withdrawing waits for an
+approval in progress (and the other way round), so a withdrawn reel is never usable.
+
 ## Link lifetime
 
 Links last **5 minutes** (`LINK_TTL_SECONDS = 300`), are generated only after the
