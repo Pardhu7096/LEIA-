@@ -23,11 +23,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from studio_target import refuse_owner_os
+
 DEMO_PASSWORD = "studio-demo-local-only"
 
 
 def check_target() -> None:
     url = urlparse(os.getenv("DATABASE_URL", ""))
+    refuse_owner_os(os.getenv("DATABASE_URL", ""))
     if url.hostname not in ("localhost", "127.0.0.1", "::1") or "demo" not in (url.path or ""):
         raise SystemExit("Refusing: DATABASE_URL must be a local database whose name contains 'demo'.")
     if os.getenv("STUDIO_STORAGE", "").lower() != "local":

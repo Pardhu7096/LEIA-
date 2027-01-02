@@ -111,9 +111,12 @@ Pillow, httpx (Sarvam only) and the standard library. No new packages.
 # 2. Render
 ..\..\LEIA\backend\.venv\Scripts\python.exe -m studio_render render `
   --snapshot job.json --media-dir D:\studio-media\<property> --logo D:\studio-media\leia-logo.png `
-  --voice recorded --recorded-dir D:\studio-media\<property>\voice --out D:\studio-renders
+  --voice recorded --recorded-dir D:\studio-media\<property>\voice --out D:\studio-renders --internal-test
 ```
 
+- `--internal-test` is required. Command-line reels always carry the NOT FOR PUBLICATION
+  banner, because the command cannot check that the listing was verified. Use the worker for a
+  publishable reel (see [WORKFLOW.md](WORKFLOW.md#publication-safeguard-migration-022)).
 - `--media-dir`: files named `<media id>.<ext>` for the media ids in the
   snapshot (cover, photos, walkthrough). Other files are ignored.
 - `--voice recorded`: `<line id>.wav|.mp3|.m4a` per script line (ids from step 1).
@@ -140,7 +143,9 @@ makes QC report `publishable: false`.
    (choose the speaker by ear; the docs do not label genders).
 4. A native speaker reviews the Telugu templates in `script.py` (spacing of
    postpositions such as "లేయా తో", word choice) and the rendered captions.
-5. Human review of the reel, then manual posting in Metricool.
+5. An admin confirms the listing in `/studio/` (**Publication check**), then the worker
+   renders it.
+6. Human review of the reel, then manual posting in Metricool.
 
 ## Tests
 

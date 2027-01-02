@@ -50,6 +50,8 @@ from psycopg.types.json import Jsonb
 
 from database import get_connection
 from marketing_jobs import clean_error, record_transition, transition
+from studio_provenance import publication_problem
+from studio_target import refuse_owner_os
 from studio_eligibility import listing_problem, media_problem, phone_problem, snapshot_media
 from studio_render import placeholders
 from studio_render.compose import ComposeError
@@ -218,6 +220,14 @@ def complete(claim_: Claim, *, sha256: str, size: int, result, fingerprint: str,
                 (claim_.job_id,)).fetchone()
             return _requeue_or_fail(cursor, job, f"Listing changed during render: {stale}",
                                     permanent=True, render_status="failed")
+        if result.report.get("publishable"):  # no banner: the listing must still be verified now
+            unverified = publication_problem(cursor, claim_.property_id, claim_.property_version, claim_.snapshot)
+            if unverified:
+                job = cursor.execute(
+                    "SELECT id, attempts, max_attempts, current_attempt_id FROM public.marketing_jobs WHERE id = %s;",
+                    (claim_.job_id,)).fetchone()
+                return _requeue_or_fail(cursor, job, f"Listing confirmation withdrawn during render: {unverified}",
+                                        permanent=True, render_status="failed")
         updated = cursor.execute(
             """UPDATE public.marketing_renders SET status = 'succeeded', review_status = 'pending_review',
                    sha256 = %s, bytes = %s, qc = %s, script = %s, voice_provider = %s,
@@ -389,9 +399,11 @@ def process(claim_: Claim, storage, settings: Settings, *, lease: int = LEASE_SE
             recorded = (settings.recorded_root / str(claim_.property_id)) if settings.recorded_root else None
             provider = make_provider(settings.voice, recorded_dir=recorded, allow_paid=settings.allow_paid)
             test_assets = placeholders.is_placeholder(settings.logo) or bool(claim_.snapshot.get("_test_fixture"))
+            with get_connection() as connection, connection.cursor() as cursor:
+                blocked = publication_problem(cursor, claim_.property_id, claim_.property_version, claim_.snapshot)
             result = render_reel(claim_.snapshot, media_dir=media_dir, logo=settings.logo,
                                  fonts_dir=settings.fonts_dir, provider=provider, run_dir=folder / "out",
-                                 test_assets=test_assets, should_abort=beat.lost.is_set)
+                                 test_assets=test_assets, blocked=blocked, should_abort=beat.lost.is_set)
             if not result.report["passed"]:
                 failed = [c["check"] for c in result.report["checks"] if not c["pass"]]
                 raise PermanentFailure("QC failed: " + ", ".join(failed))
@@ -561,6 +573,9 @@ def inspect(*, job_id=None, property_id=None, storage=None, settings=None, setti
         check("agent_phone_in_reel", bool((snapshot.get("agent") or {}).get("phone")),
               None if (snapshot.get("agent") or {}).get("phone") else "no verified phone; end card omitted",
               blocking=False)
+        unverified = publication_problem(cursor, selected["property_id"], selected["property_version"], snapshot)
+        check("listing_verified_for_publication", unverified is None,
+              f"{unverified}: INTERNAL TEST only" if unverified else None, blocking=False)
         approved = cursor.execute(
             """SELECT count(*) AS n FROM public.marketing_renders WHERE property_id = %s
                AND property_version = %s AND review_status = 'approved';""",
@@ -601,6 +616,7 @@ def inspect(*, job_id=None, property_id=None, storage=None, settings=None, setti
 
 
 def check_targets(allow_remote_db: bool, allow_remote_storage: bool) -> None:
+    refuse_owner_os(os.getenv("DATABASE_URL", ""))
     host = urlparse(os.getenv("DATABASE_URL", "")).hostname or ""
     if host not in ("localhost", "127.0.0.1", "::1") and not allow_remote_db:
         raise SystemExit("Refusing a non-local DATABASE_URL. Pass --allow-remote-database once approved.")

@@ -15,7 +15,7 @@ from .script import Line
 
 TELUGU_FONT = "Noto Sans Telugu"
 LATIN_FONT = "Noto Sans"
-TEST_BANNER = "TEST PLACEHOLDER · NOT FOR PUBLICATION"
+TEST_BANNER = "INTERNAL TEST · NOT FOR PUBLICATION"
 
 
 @dataclass

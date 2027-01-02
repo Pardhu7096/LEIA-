@@ -4,10 +4,13 @@
     python -m studio_render script --snapshot job.json
     python -m studio_render render --snapshot job.json --media-dir <dir> --logo logo.png \
         --fonts-dir <dir> --voice silent|recorded|sarvam [--recorded-dir <dir>] [--allow-paid] \
-        --out <dir> [--internal-test]
+        --out <dir> --internal-test
     python -m studio_render qc <reel.mp4>
 
 Nothing here publishes anything. Paid voice calls need --allow-paid.
+
+Reels from this command are always internal tests: it reads a file and cannot check that
+the listing was verified. Only studio_worker.py can produce a publishable reel.
 """
 
 from __future__ import annotations
@@ -62,9 +65,9 @@ def cmd_render(args) -> int:
     media_dir, logo = Path(args.media_dir), Path(args.logo)
     test_assets = placeholders.is_placeholder(media_dir, logo, Path(args.snapshot)) or \
         bool(snapshot.get("_test_fixture"))
-    if test_assets and not args.internal_test:
-        print("Placeholder assets detected. Re-run with --internal-test (output is never publishable).",
-              file=sys.stderr)
+    if not args.internal_test:
+        print("This command only makes internal test reels. Re-run with --internal-test, or use "
+              "studio_worker.py for a reel that can be published.", file=sys.stderr)
         return 2
     if not logo.is_file():
         print(f"Logo not found: {logo}", file=sys.stderr)
@@ -81,7 +84,8 @@ def cmd_render(args) -> int:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = Path(args.out) / f"{(snapshot.get('property_id') or 'property')[:8]}-v{script.property_version}-{stamp}"
     result = render_reel(snapshot, media_dir=media_dir, logo=logo, fonts_dir=Path(args.fonts_dir),
-                         provider=provider, run_dir=run_dir, test_assets=test_assets)
+                         provider=provider, run_dir=run_dir, test_assets=test_assets,
+                         blocked="rendered from the command line, listing not verified")
     print(qc.format_report(result.report))
     print(f"\nReel: {result.output}")
     return 0 if result.report["passed"] else 1
@@ -120,7 +124,7 @@ def main(argv=None) -> int:
     p.add_argument("--recorded-dir")
     p.add_argument("--allow-paid", action="store_true", help="permit paid TTS calls")
     p.add_argument("--out", required=True)
-    p.add_argument("--internal-test", action="store_true", help="allow placeholder assets")
+    p.add_argument("--internal-test", action="store_true", help="required: the reel is never publishable")
     p.set_defaults(func=cmd_render)
 
     p = sub.add_parser("qc", help="re-run quality checks on a reel")

@@ -59,7 +59,10 @@ def frozen_and_black(path: Path) -> tuple[list[str], list[str]]:
 
 
 def run_qc(video: Path, *, script: dict | None = None, captions: Path | None = None,
-           placeholders: bool = False, silent_voice: bool = False) -> dict:
+           placeholders: bool = False, silent_voice: bool = False,
+           blocked: str | None = "listing verification was not checked") -> dict:
+    """``blocked`` says why the listing may not be published. It is set unless the caller
+    checked the listing and passes None, so a forgotten check can never be publishable."""
     results: list[dict] = []
     info = tools.probe(video)
     v = next((s for s in info["streams"] if s.get("codec_type") == "video"), None)
@@ -115,9 +118,11 @@ def run_qc(video: Path, *, script: dict | None = None, captions: Path | None = N
     return {
         "video": str(video),
         "passed": passed,
-        "publishable": passed and not placeholders and not silent_voice,
+        "publishable": passed and not placeholders and not silent_voice and blocked is None,
+        "publication_block": blocked,
         "verdict": ("INTERNAL TEST ONLY: uses placeholder logo/footage, never publish" if placeholders
                     else "INTERNAL TEST ONLY: silent test voice" if silent_voice
+                    else f"INTERNAL TEST ONLY: {blocked}" if passed and blocked
                     else "Automated checks passed; needs human review" if passed
                     else "FAILED automated checks"),
         "checks": results,
