@@ -98,12 +98,12 @@ RENDER_FIELDS = sql.SQL("""
     r.id, r.job_id, r.property_id, r.property_version, r.attempt_no, r.status, r.review_status,
     r.bytes, r.voice_provider, r.narration_chars, r.narration_cost_micro_inr, r.duration_ms,
     r.error, r.started_at, r.finished_at, r.reviewed_at, r.review_note,
-    r.qc ->> 'verdict' AS qc_verdict, (r.qc ->> 'passed')::boolean AS qc_passed,
+    r.qc ->> 'verdict' AS qc_verdict, (r.qc -> 'passed') = 'true'::jsonb AS qc_passed,
     -- Publishable only if this renderer recorded that it left the banner out for a verified
     -- listing. Reels made before migration 022 have no such record and never qualify.
-    (coalesce((r.qc ->> 'publishable')::boolean, FALSE) AND (r.qc -> 'banner') = 'false'::jsonb
+    ((r.qc -> 'publishable') = 'true'::jsonb AND (r.qc -> 'banner') = 'false'::jsonb
         AND (r.qc -> 'publication_block') = 'null'::jsonb) IS TRUE AS publishable,
-    (coalesce((r.qc ->> 'banner')::boolean, FALSE)
+    (((r.qc -> 'banner') = 'true'::jsonb) IS TRUE
         OR coalesce(r.qc ->> 'verdict', '') LIKE 'INTERNAL TEST ONLY: uses placeholder%%') AS has_banner,
     (r.qc ->> 'timeline_seconds')::float AS seconds,
     r.purged_at IS NOT NULL AS purged""")
@@ -175,21 +175,23 @@ def list_renders(job_id: UUID, response: Response, user=Depends(require_staff)):
                        WHERE r.job_id = %s AND {} ORDER BY r.attempt_no DESC;""").format(
                 RENDER_FIELDS, condition),
             (job_id, *params)).fetchall()
-        if rows:
-            snapshot = cursor.execute("SELECT property_snapshot AS s FROM public.marketing_jobs WHERE id = %s;",
-                                      (job_id,)).fetchone()["s"]
-            for row in rows:
-                problem = _unverified(cursor, row, snapshot)
+        for row in rows:
+            if row["status"] == "succeeded" and not row["has_banner"]:
+                problem = eligibility(cursor, row)
                 if problem:
-                    row["publishable"], row["qc_verdict"] = False, problem
+                    row["qc_verdict"] = problem
+                row["publishable"] = bool(row["publishable"] and not problem and row["review_status"] in AVAILABLE)
     return rows
 
 
 def _verification_state(cursor, job) -> dict:
     found = verification(cursor, job["property_id"], job["property_version"])
-    problem = publication_problem(cursor, job["property_id"], job["property_version"], job["property_snapshot"])
+    stale = listing_problem(cursor, job["property_id"], job["property_version"])
+    problem = stale or publication_problem(cursor, job["property_id"], job["property_version"],
+                                           job["property_snapshot"])
     return {"verified": problem is None, "problem": problem,
-            "can_verify": unconfirmable_problem(cursor, job["property_id"], job["property_snapshot"]) is None,
+            "can_verify": stale is None
+            and unconfirmable_problem(cursor, job["property_id"], job["property_snapshot"]) is None,
             **(found or {"evidence": None, "verified_at": None, "verified_by": None})}
 
 
@@ -226,12 +228,10 @@ def verify_listing(job_id: UUID, payload: VerifyListing, response: Response, use
             raise HTTPException(409, f"This listing cannot be verified: {problem}.")
         if cursor.execute("SELECT to_regclass('public.studio_listing_verifications') AS t;").fetchone()["t"] is None:
             raise HTTPException(503, "Listing verification is not set up yet (migration 022).")
+        _withdraw(cursor, job, user)  # a new confirmation replaces the active one; history is kept
         cursor.execute(
             """INSERT INTO public.studio_listing_verifications (property_id, property_version, evidence, verified_by)
-               VALUES (%s, %s, %s, %s)
-               ON CONFLICT (property_id, property_version) DO UPDATE
-               SET evidence = EXCLUDED.evidence, verified_by = EXCLUDED.verified_by,
-                   verified_at = clock_timestamp(), revoked_at = NULL, revoked_by = NULL;""",
+               VALUES (%s, %s, %s, %s);""",
             (job["property_id"], job["property_version"], payload.evidence, user["id"]))
         return _verification_state(cursor, job)
 
@@ -243,11 +243,15 @@ def revoke_verification(job_id: UUID, response: Response, user=Depends(require_a
     with get_connection() as connection, connection.cursor() as cursor:
         job = _verification_job(cursor, job_id, lock=True)
         if cursor.execute("SELECT to_regclass('public.studio_listing_verifications') AS t;").fetchone()["t"]:
-            cursor.execute(
-                """UPDATE public.studio_listing_verifications SET revoked_at = clock_timestamp(), revoked_by = %s
-                   WHERE property_id = %s AND property_version = %s AND revoked_at IS NULL;""",
-                (user["id"], job["property_id"], job["property_version"]))
+            _withdraw(cursor, job, user)
         return _verification_state(cursor, job)
+
+
+def _withdraw(cursor, job, user) -> None:
+    cursor.execute(
+        """UPDATE public.studio_listing_verifications SET revoked_at = clock_timestamp(), revoked_by = %s
+           WHERE property_id = %s AND property_version = %s AND revoked_at IS NULL;""",
+        (user["id"], job["property_id"], job["property_version"]))
 
 
 def _job_for_update(cursor, job_id):

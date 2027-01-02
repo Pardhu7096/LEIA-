@@ -20,7 +20,8 @@ NOT_VERIFIED = "listing data is not verified for publication"
 # Digits may follow ("demo2"), letters may not ("Democracy Nagar", "Testa Towers").
 _WORDS = re.compile(
     r"(?<![a-z])(?:test(?:ing)?|demo|dummy|sample|fictional|fictitious|synthetic|placeholder|fake|mock|"
-    r"example|lorem ipsum)s?(?![a-z])", re.IGNORECASE)
+    r"example|lorem ipsum)s?(?![a-z])|టెస్ట్|డెమో|కల్పిత", re.IGNORECASE)
+_JOINED = re.compile(r"(?<![A-Za-z])(?:Test|Demo|Dummy|Sample|Fake|Mock)(?=[A-Z])")  # "TestProperty"
 SYNTHETIC_DATABASE = re.compile(r"demo|test|synthetic|sandbox|fixture|preview", re.IGNORECASE)
 # Reserved by RFC 2606 and RFC 6761: no real person can have one of these addresses.
 _RESERVED_EMAIL = re.compile(
@@ -40,9 +41,10 @@ def synthetic_problem(snapshot: dict) -> str | None:
         return "fictional test listing"
     facts, agent = snapshot.get("property") or {}, snapshot.get("agent") or {}
     for label, value in (("title", facts.get("title")), ("locality", facts.get("locality")),
-                         ("city", facts.get("city")), ("builder name", facts.get("builder_name")),
+                         ("city", facts.get("city")), ("address", facts.get("address")),
+                         ("project name", facts.get("project_name")), ("builder name", facts.get("builder_name")),
                          ("agent name", agent.get("name"))):
-        if value and _WORDS.search(str(value)):
+        if value and (_WORDS.search(str(value)) or _JOINED.search(str(value))):
             return f"fictional or test listing (see its {label})"
     if _dummy_phone(agent.get("phone")):
         return "the agent phone is a dummy number"

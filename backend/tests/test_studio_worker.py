@@ -943,7 +943,8 @@ def real_listing(database, http, storage, quiet_queue, monkeypatch):
 @pytest.mark.parametrize("change", [
     {"title": "TEST Residency"}, {"title": "Palm Grove (demo2)"}, {"title": "test_listing 4"},
     {"title": "Fictional Heights"}, {"title": "Synthetic Villas"}, {"locality": "Sample Nagar"},
-    {"builder_name": "Dummy Builders"},
+    {"builder_name": "Dummy Builders"}, {"project_name": "TEST Project"}, {"address": "1 Demo Street"},
+    {"title": "TestProperty"}, {"title": "టెస్ట్ ఫ్లాట్"},
 ])
 def test_fictional_words_are_recognised(change):
     facts = {"title": "Sea Breeze", "locality": "Madhurawada", "city": "Visakhapatnam", "builder_name": None}
@@ -957,7 +958,7 @@ def test_other_fictional_signals_and_real_names():
     for phone in ("+919876543210", "+919999999999", "+911234567890"):
         assert check({"agent": {"phone": phone}})
     assert check({"agent": {"name": "TEST Agent"}})
-    for title in ("Democracy Nagar", "Contest Towers", "Testa Homes", "Greatest View", "Raj Avenue"):
+    for title in ("Democracy Nagar", "Contest Towers", "Testa Homes", "Greatest View", "Raj Avenue", "Testarossa Villa"):
         assert check({"property": {"title": title}}) is None, title
     for email in ("a@example.com", "a@demo.example.com", "a@leia.test", "a@x.invalid", "a@localhost"):
         assert provenance.reserved_email(email), email
@@ -1059,16 +1060,26 @@ def test_confirmation_needs_a_current_admin_this_version_and_the_migration(datab
     assert problem() == provenance.NOT_VERIFIED
 
 
-@pytest.mark.parametrize("port", [55432, 55433])
-def test_demo_seed_refuses_owner_os_ports(monkeypatch, port):
+@pytest.mark.parametrize("url", [
+    "postgresql://postgres@127.0.0.1:55432/leia_studio_demo",
+    "postgresql://postgres@127.0.0.1:55433/leia_studio_demo",
+    "postgresql://postgres@127.0.0.1/leia_studio_demo?port=55433",
+    "postgresql://postgres@127.0.0.1:55650,127.0.0.1:55433/leia_studio_demo",
+    "postgresql://postgres@127.0.0.1/leia_studio_demo",  # PGPORT below
+    "postgresql://postgres@127.0.0.1:55650/leia_studio_demo?service=owner",
+])
+def test_local_runs_refuse_owner_os(monkeypatch, url):
     import studio_demo
 
     monkeypatch.setenv("STUDIO_STORAGE", "local")
-    monkeypatch.setenv("DATABASE_URL", f"postgresql://postgres@127.0.0.1:{port}/leia_studio_demo")
-    with pytest.raises(SystemExit, match="Owner OS"):
-        studio_demo.check_target()
-    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55650/leia_studio_demo")
-    studio_demo.check_target()
+    monkeypatch.setenv("PGPORT", "55433")
+    monkeypatch.setenv("DATABASE_URL", url)
+    for check in (studio_demo.check_target, lambda: worker.check_targets(False, False)):
+        with pytest.raises(SystemExit, match="Refusing"):
+            check()
+        monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55650/leia_studio_demo")
+        check()
+        monkeypatch.setenv("DATABASE_URL", url)
 
 
 def clean_reel(database, http, storage, official, real_listing):
@@ -1218,3 +1229,66 @@ def test_older_placeholder_reels_still_open_as_internal_tests(database, http, st
         connection.execute("UPDATE marketing_renders SET qc = %s WHERE id = %s", (Jsonb(old), render_id))
     opened = link(http, admin, render_id, "download")
     assert opened.status_code == 200 and opened.json()["filename"].startswith("INTERNAL-TEST-")
+
+
+@pytest.mark.parametrize("test_assets, blocked, voice, banner", [
+    (False, "not verified", "recorded", True), (True, None, "recorded", True), (False, None, "silent", True),
+    (False, None, "recorded", False),
+])
+def test_banner_is_composed_into_every_unpublishable_reel(tmp_path, monkeypatch, test_assets, blocked, voice, banner):
+    """The real pipeline without FFmpeg: what is burned in, what is recorded, and the real QC verdict."""
+    from studio_render import pipeline, placeholders, qc
+
+    composed = {}
+
+    def compose(script, snapshot, *, output, test_banner, **_):
+        composed["banner"] = test_banner
+        output.write_bytes(b"video")
+        return {"test_banner": test_banner, "total_seconds": 24.0}
+
+    monkeypatch.setattr(pipeline, "compose", compose)
+    monkeypatch.setattr(qc.tools, "probe", lambda path: {"format": {"duration": "24.0"}, "streams": [
+        {"codec_type": "video", "width": 1080, "height": 1920, "codec_name": "h264", "pix_fmt": "yuv420p",
+         "avg_frame_rate": "30/1"}, {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000"}]})
+    monkeypatch.setattr(qc, "moov_before_mdat", lambda path: True)
+    monkeypatch.setattr(qc, "loudness", lambda path: (-14.0, -2.0))
+    monkeypatch.setattr(qc, "frozen_and_black", lambda path: ([], []))
+    provider = SimpleNamespace(name=voice, paid=False, synthesize=lambda line, out: 2.4)
+    report = pipeline.render_reel(placeholders.SNAPSHOT, media_dir=tmp_path, logo=tmp_path / "logo.png",
+                                  fonts_dir=tmp_path, provider=provider, run_dir=tmp_path / "run",
+                                  test_assets=test_assets, blocked=blocked).report
+    assert report["passed"] is True
+    assert composed["banner"] is banner and report["banner"] is banner
+    assert report["publishable"] is not banner and report["publication_block"] == blocked
+
+
+def test_sold_listing_and_rejected_reel_are_not_listed_as_publishable(database, http, storage, official, fake_render,
+                                                                      real_listing):
+    admin, job, render_id = clean_reel(database, http, storage, official, real_listing)
+
+    def listed():
+        return http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(admin)).json()[0]
+
+    assert listed()["publishable"] is True
+    with database() as connection:
+        connection.execute("UPDATE properties SET availability = 'sold' WHERE id = %s", (job["property_id"],))
+    assert listed()["publishable"] is False and "no longer" in listed()["qc_verdict"]
+    state = http.get(verify_url(job), headers=headers(admin)).json()
+    assert state["verified"] is False and state["can_verify"] is False
+    with database() as connection:
+        connection.execute("UPDATE properties SET availability = 'available' WHERE id = %s", (job["property_id"],))
+        connection.execute("UPDATE marketing_renders SET review_status = 'rejected' WHERE id = %s", (render_id,))
+    assert listed()["publishable"] is False
+
+
+def test_confirmation_history_is_kept(database, http, real_listing):
+    _, admin, _, job = real_listing
+    for _ in range(2):
+        assert http.put(verify_url(job), json=CONFIRM, headers=headers(admin)).status_code == 200
+    http.delete(verify_url(job), headers=headers(admin))
+    http.put(verify_url(job), json=CONFIRM, headers=headers(admin))
+    with database() as connection:
+        rows = connection.execute("SELECT revoked_at, revoked_by FROM studio_listing_verifications "
+                                  "WHERE property_id = %s ORDER BY verified_at", (job["property_id"],)).fetchall()
+    assert [row["revoked_at"] is None for row in rows] == [False, False, True]
+    assert all(row["revoked_by"] == admin["id"] for row in rows[:2])

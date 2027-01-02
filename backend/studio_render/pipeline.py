@@ -89,7 +89,7 @@ def render_reel(snapshot: dict, *, media_dir: Path, logo: Path, fonts_dir: Path,
     report = qc.run_qc(output, script=script_dict, captions=work / "captions.ass", placeholders=test_assets,
                        silent_voice=provider.name == "silent", blocked=blocked)
     report["voice"] = provider.name
-    report["banner"] = banner
+    report["banner"] = manifest["test_banner"]  # what was composed, not what was asked for
     report["timeline_seconds"] = manifest["total_seconds"]
     report["renderer"] = RENDERER_VERSION
     qc.save(report, run_dir / "qc.json")

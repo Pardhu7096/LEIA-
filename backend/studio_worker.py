@@ -51,6 +51,7 @@ from psycopg.types.json import Jsonb
 from database import get_connection
 from marketing_jobs import clean_error, record_transition, transition
 from studio_provenance import publication_problem
+from studio_target import refuse_owner_os
 from studio_eligibility import listing_problem, media_problem, phone_problem, snapshot_media
 from studio_render import placeholders
 from studio_render.compose import ComposeError
@@ -225,7 +226,7 @@ def complete(claim_: Claim, *, sha256: str, size: int, result, fingerprint: str,
                 job = cursor.execute(
                     "SELECT id, attempts, max_attempts, current_attempt_id FROM public.marketing_jobs WHERE id = %s;",
                     (claim_.job_id,)).fetchone()
-                return _requeue_or_fail(cursor, job, f"Listing changed during render: {unverified}",
+                return _requeue_or_fail(cursor, job, f"Listing confirmation withdrawn during render: {unverified}",
                                         permanent=True, render_status="failed")
         updated = cursor.execute(
             """UPDATE public.marketing_renders SET status = 'succeeded', review_status = 'pending_review',
@@ -615,6 +616,7 @@ def inspect(*, job_id=None, property_id=None, storage=None, settings=None, setti
 
 
 def check_targets(allow_remote_db: bool, allow_remote_storage: bool) -> None:
+    refuse_owner_os(os.getenv("DATABASE_URL", ""))
     host = urlparse(os.getenv("DATABASE_URL", "")).hostname or ""
     if host not in ("localhost", "127.0.0.1", "::1") and not allow_remote_db:
         raise SystemExit("Refusing a non-local DATABASE_URL. Pass --allow-remote-database once approved.")

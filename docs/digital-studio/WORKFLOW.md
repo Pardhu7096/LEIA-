@@ -90,7 +90,8 @@ with the reason in `publication_block`, and the download is named `INTERNAL-TEST
    and CRM approval does not count. A new listing version needs a new confirmation.
 2. Nothing marks the data as fictional. These can never be confirmed: pipeline fixtures; a
    database whose name contains demo, test, synthetic, sandbox, fixture or preview; words
-   such as TEST, demo, sample or fictional in the title, place, builder or agent name;
+   such as TEST, demo, sample or fictional in the title, address, place, project, builder or
+   agent name (a real listing with such a word must be renamed and approved again);
    dummy phone numbers; listings or confirmations by accounts on reserved e-mail domains.
 3. The logo is not a placeholder, the voice is not silent and QC passed.
 
@@ -116,7 +117,8 @@ Every reel that is not publishable has the banner, and QC records `banner`. Reel
 this safeguard have no such record. Older placeholder reels still open as internal tests. Any
 other older reel cannot be approved, opened or downloaded, even if the listing is confirmed
 later: render it again. Repeating an approval re-checks the listing. Withdrawing waits for an
-approval in progress (and the other way round), so a withdrawn reel is never usable.
+approval in progress (and the other way round), and afterwards no new link is issued. Files
+already downloaded cannot be recalled.
 
 ## Link lifetime
 
@@ -144,13 +146,14 @@ Prerequisites: FFmpeg and fonts as in [REEL_MVP.md](REEL_MVP.md), PostgreSQL 18
 binaries, Git Bash. Nothing here touches staging or R2.
 
 **Ports.** On the LEIA computer, 55432 and 55433 belong to Owner OS (55433 is its live
-database). Never use them here; `studio_demo.py` refuses both. If step 1 reports that
+database). Never use them here; `studio_demo.py` and `studio_worker.py` refuse both. If step 1 reports that
 55650 is in use, stop and pick another free port for every command below.
 
 ```bash
 # 1. Disposable PostgreSQL on 127.0.0.1:55650 (trust auth, scratch folder)
 BIN="/c/Program Files/PostgreSQL/18/bin"; PG=/d/LEIA-studio-tools/pg-demo
-"$BIN/pg_isready.exe" -h 127.0.0.1 -p 55650 && echo "STOP: port 55650 is in use"
+# Run this line alone first. Continue only if it says "no response".
+"$BIN/pg_isready.exe" -h 127.0.0.1 -p 55650
 "$BIN/initdb.exe" -D $PG -U postgres -A trust -E UTF8 --no-locale
 "$BIN/pg_ctl.exe" -D $PG -o "-p 55650 -c listen_addresses=127.0.0.1" -l $PG.log start
 "$BIN/psql.exe" -h 127.0.0.1 -p 55650 -U postgres -c "CREATE DATABASE leia_studio_demo;"
@@ -231,7 +234,8 @@ and `marketing_renders`. They share no objects (both only reference
 | Wrong render approved | **Regenerate**, then approve the new render with `replace` (old one becomes `superseded`). |
 | Leaked or unwanted R2 link | Links last 5 minutes and cannot be revoked; rotate the R2 access key in an emergency. |
 | Orphaned or expired objects | `--cleanup` (with `--allow-remote-storage` for R2). Never deletes running, pending-review or approved renders. |
-| Code rollback | Stop all workers first, then redeploy the previous API commit. Tables from 016 can stay: the M1/M2 code ignores them. |
+| Job failed: `Listing confirmation withdrawn during render` | Confirm the listing again if it is real, then **Retry**. Without a confirmation, Retry makes an internal test reel. |
+| Code rollback | Stop all workers first, then redeploy the previous API commit. Tables from 016 and 022 can stay: older code ignores them. **Code from before migration 022 has no publication safeguard:** it would approve, open and render unverified listings without the banner. Keep the workers stopped and `/studio/`, `/studio-files/` and `/staff/marketing/` blocked at the proxy until the safeguard is back. |
 | Schema rollback of 016 (loses render history) | Stop workers and take a backup, then run the SQL below as the owner. R2 objects under `renders/` are not removed; list and delete them separately. Re-applying 016 afterwards is supported. |
 
 ```sql

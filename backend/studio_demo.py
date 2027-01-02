@@ -23,17 +23,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from studio_target import refuse_owner_os
+
 DEMO_PASSWORD = "studio-demo-local-only"
-
-
-# PostgreSQL servers that belong to Owner OS on this computer (local stack and live).
-OWNER_OS_PORTS = {55432, 55433}
 
 
 def check_target() -> None:
     url = urlparse(os.getenv("DATABASE_URL", ""))
-    if url.port in OWNER_OS_PORTS:
-        raise SystemExit(f"Refusing: port {url.port} belongs to Owner OS. Use the port in docs/digital-studio/WORKFLOW.md.")
+    refuse_owner_os(os.getenv("DATABASE_URL", ""))
     if url.hostname not in ("localhost", "127.0.0.1", "::1") or "demo" not in (url.path or ""):
         raise SystemExit("Refusing: DATABASE_URL must be a local database whose name contains 'demo'.")
     if os.getenv("STUDIO_STORAGE", "").lower() != "local":
