@@ -958,7 +958,7 @@ def test_other_fictional_signals_and_real_names():
     for phone in ("+919876543210", "+919999999999", "+911234567890"):
         assert check({"agent": {"phone": phone}})
     assert check({"agent": {"name": "TEST Agent"}})
-    for title in ("Democracy Nagar", "Contest Towers", "Testa Homes", "Greatest View", "Raj Avenue", "Testarossa Villa"):
+    for title in ("Democracy Nagar", "Contest Towers", "Testa Homes", "Greatest View", "Raj Avenue", "Testarossa Villa", "లేటెస్ట్ ఫ్లాట్", "డెమోక్రసీ నగర్"):
         assert check({"property": {"title": title}}) is None, title
     for email in ("a@example.com", "a@demo.example.com", "a@leia.test", "a@x.invalid", "a@localhost"):
         assert provenance.reserved_email(email), email
@@ -1064,6 +1064,7 @@ def test_confirmation_needs_a_current_admin_this_version_and_the_migration(datab
     "postgresql://postgres@127.0.0.1:55432/leia_studio_demo",
     "postgresql://postgres@127.0.0.1:55433/leia_studio_demo",
     "postgresql://postgres@127.0.0.1/leia_studio_demo?port=55433",
+    "postgresql://postgres@127.0.0.1:055433/leia_studio_demo",
     "postgresql://postgres@127.0.0.1:55650,127.0.0.1:55433/leia_studio_demo",
     "postgresql://postgres@127.0.0.1/leia_studio_demo",  # PGPORT below
     "postgresql://postgres@127.0.0.1:55650/leia_studio_demo?service=owner",

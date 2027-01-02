@@ -7,7 +7,7 @@ import os
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
-OWNER_OS_PORTS = {"55432", "55433"}  # local stack and live
+OWNER_OS_PORTS = {55432, 55433}  # local stack and live
 
 
 def refuse_owner_os(url: str) -> None:
@@ -18,7 +18,10 @@ def refuse_owner_os(url: str) -> None:
         raise SystemExit("Refusing: DATABASE_URL is not a valid PostgreSQL address.") from None
     if settings.get("service") or os.getenv("PGSERVICE"):
         raise SystemExit("Refusing: name the database server in DATABASE_URL, not in a PostgreSQL service file.")
-    ports = {port.strip() for port in str(settings.get("port") or os.getenv("PGPORT") or "5432").split(",")}
-    if ports & OWNER_OS_PORTS or "" in ports:
+    try:
+        ports = {int(port) for port in str(settings.get("port") or os.getenv("PGPORT") or "5432").split(",")}
+    except ValueError:
+        raise SystemExit("Refusing: give every database server in DATABASE_URL a port number.") from None
+    if ports & OWNER_OS_PORTS:
         raise SystemExit("Refusing: ports 55432 and 55433 belong to Owner OS. "
                          "Use the port in docs/digital-studio/WORKFLOW.md.")
