@@ -8,6 +8,7 @@ renderer is replaced by a fast fake except in the FFmpeg end-to-end test.
 
 import json
 import os
+import re
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ import auth  # noqa: E402
 import crm  # noqa: E402
 import marketing_jobs  # noqa: E402
 import migrate_crm  # noqa: E402
+import studio_provenance as provenance  # noqa: E402
 import studio_review  # noqa: E402
 import studio_storage  # noqa: E402
 import studio_worker as worker  # noqa: E402
@@ -264,16 +266,16 @@ def fake_render(monkeypatch):
     """Fast stand-in for the FFmpeg pipeline. Records the media it was given."""
     seen = {}
 
-    def render(snapshot, *, media_dir, logo, fonts_dir, provider, run_dir, test_assets, should_abort):
+    def render(snapshot, *, media_dir, logo, fonts_dir, provider, run_dir, test_assets, blocked, should_abort):
         seen["media"] = sorted(p.name for p in Path(media_dir).iterdir())
-        seen["test_assets"] = test_assets
+        seen["test_assets"], seen["blocked"] = test_assets, blocked
         if seen.get("raise"):
             raise seen["raise"]
         run_dir.mkdir(parents=True, exist_ok=True)
         output = run_dir / "reel.mp4"
         output.write_bytes(b"fake-reel-" + uuid4().bytes)
         output.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nx\n", encoding="utf-8")
-        report = {"passed": True, "publishable": not test_assets, "checks": [],
+        report = {"passed": True, "publishable": not test_assets and blocked is None, "checks": [],
                   "verdict": "INTERNAL TEST ONLY" if test_assets else "ok", "timeline_seconds": 24.5}
         return RenderResult(output, output.with_suffix(".srt"), build_script(snapshot), report, {},
                             provider.name, 225, 0)
@@ -793,7 +795,8 @@ def test_dry_run_is_read_only_and_reports_the_job(database, http, storage, setti
     assert report["would_claim"] is True, report
     assert report["job"]["job_id"] == str(job["id"]) and report["job"]["photos"] == 2
     assert report["job"]["walkthroughs"] == 1
-    assert {c["check"] for c in report["checks"] if not c["ok"]} == {"logo_official", "narration"}
+    assert {c["check"] for c in report["checks"] if not c["ok"]} == {
+        "logo_official", "narration", "listing_verified_for_publication"}
     assert "+91" not in json.dumps(report)  # no phone numbers in the report
     assert table_state(database, job["id"]) == before
     assert job_row(database, other["id"])["status"] == "processing"  # dry run never reaps
@@ -854,7 +857,7 @@ def test_cli_dry_run_and_targeted_once(database, http, storage, settings, fake_r
     agent, admin = make_user(database, "agent"), make_user(database, "admin")
     _, first = approved_listing(database, http, storage, agent, admin)
     _, job = approved_listing(database, http, storage, agent, admin)
-    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55433/leia_studio_worker_test")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55650/leia_studio_worker_test")
     monkeypatch.setenv("STUDIO_LOGO_PATH", str(settings.logo))
     monkeypatch.setenv("LEIA_STUDIO_FONTS", str(settings.fonts_dir))
     monkeypatch.setenv("STUDIO_VOICE", "silent")
@@ -874,7 +877,7 @@ def test_cli_dry_run_and_targeted_once(database, http, storage, settings, fake_r
 
 def test_environment_label_never_mistakes_local_for_staging(monkeypatch):
     cases = [
-        ("postgresql://postgres@127.0.0.1:55433/leia_studio_demo", "", "local-demo"),
+        ("postgresql://postgres@127.0.0.1:55650/leia_studio_demo", "", "local-demo"),
         ("postgresql://postgres@localhost/leia_marketing_test", "", "local"),
         ("postgresql://postgres@127.0.0.1/leia_studio_demo", "staging", "local-demo"),  # local wins
         ("postgresql://u@db.example.com/leia_staging", "staging", "staging"),
@@ -894,3 +897,172 @@ def test_environment_endpoint_is_public_and_reveals_no_host(database, http, monk
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     assert response.json()["environment"] == "staging"
     assert "example.com" not in response.text and "secret" not in response.text
+
+
+# ------------------------------------------------------------------ publication safeguard
+
+CONFIRM = {"property_is_real": True, "media_is_authentic": True, "facts_checked": True, "evidence": "site_visit"}
+
+
+def verify_url(job):
+    return f"/staff/marketing/jobs/{job['id']}/verification"
+
+
+@pytest.fixture
+def official(tmp_path):
+    """Settings a real reel would use: a logo that is not a placeholder, and a voice."""
+    logo = tmp_path / "official" / "leia-logo.png"
+    logo.parent.mkdir()
+    logo.write_bytes(b"logo")
+    return worker.Settings(logo=logo, fonts_dir=tmp_path, voice="silent")
+
+
+@pytest.fixture
+def real_listing(database, http, storage, quiet_queue, monkeypatch):
+    """A listing with nothing fictional about it, as in a real database. Returns (agent, admin, listing, job)."""
+    monkeypatch.setattr(provenance, "SYNTHETIC_DATABASE", re.compile("no-such-database"))
+    monkeypatch.setitem(LISTING, "title", "Sea Breeze Residency")
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    with database() as connection:
+        for user, name in ((agent, "Agent One"), (admin, "Admin One")):
+            connection.execute("UPDATE users SET name = %s, email = %s WHERE id = %s",
+                               (name, f"{uuid4()}@leia-homes.in", user["id"]))
+    created = http.post("/staff/properties", json=LISTING, headers=headers(agent)).json()
+    with database() as connection:
+        connection.execute("INSERT INTO property_media (id, property_id, kind, content) VALUES (%s, %s, 'cover', %s)",
+                           (uuid4(), created["id"], jpeg()))
+        connection.execute("""UPDATE users SET studio_phone = '+919812304567', studio_phone_verified_at = now(),
+                                  studio_phone_verified_by = %s WHERE id = %s""", (admin["id"], agent["id"]))
+    listing, job = _approve(database, http, agent, admin, created)
+    return agent, admin, listing, job
+
+
+@pytest.mark.parametrize("change", [
+    {"title": "TEST Residency"}, {"title": "Palm Grove (demo2)"}, {"title": "test_listing 4"},
+    {"title": "Fictional Heights"}, {"title": "Synthetic Villas"}, {"locality": "Sample Nagar"},
+    {"builder_name": "Dummy Builders"},
+])
+def test_fictional_words_are_recognised(change):
+    facts = {"title": "Sea Breeze", "locality": "Madhurawada", "city": "Visakhapatnam", "builder_name": None}
+    assert provenance.synthetic_problem({"property": facts}) is None
+    assert provenance.synthetic_problem({"property": {**facts, **change}})
+
+
+def test_other_fictional_signals_and_real_names():
+    check = provenance.synthetic_problem
+    assert check({"_test_fixture": "x"})
+    for phone in ("+919876543210", "+919999999999", "+911234567890"):
+        assert check({"agent": {"phone": phone}})
+    assert check({"agent": {"name": "TEST Agent"}})
+    for title in ("Democracy Nagar", "Contest Towers", "Testa Homes", "Greatest View", "Raj Avenue"):
+        assert check({"property": {"title": title}}) is None, title
+    for email in ("a@example.com", "a@demo.example.com", "a@leia.test", "a@x.invalid", "a@localhost"):
+        assert provenance.reserved_email(email), email
+    for email in ("a@gmail.com", "a@leia-homes.in", "a@latest.com", "a@myexample.com"):
+        assert not provenance.reserved_email(email), email
+    for name in ("leia_studio_demo", "leia_studio_worker_test", "leia_synthetic"):
+        assert provenance.SYNTHETIC_DATABASE.search(name)
+    for name in ("leia", "leia_staging"):
+        assert not provenance.SYNTHETIC_DATABASE.search(name)
+
+
+def test_qc_is_unpublishable_unless_the_caller_clears_it():
+    import inspect
+
+    from studio_render import pipeline, qc
+
+    assert inspect.signature(qc.run_qc).parameters["blocked"].default  # a reason, not None
+    assert inspect.signature(pipeline.render_reel).parameters["blocked"].default is inspect.Parameter.empty
+
+
+def test_fictional_listing_stays_internal_with_the_official_logo(database, http, storage, official, fake_render,
+                                                                 quiet_queue):
+    """The gap this closes: real logo + fictional listing used to be publishable."""
+    agent, admin = make_user(database, "agent"), make_user(database, "admin")
+    _, job, render_id = rendered_job(database, http, storage, official, agent, admin)
+    assert fake_render["test_assets"] is False and fake_render["blocked"]  # only the listing blocks it
+    assert render_row(database, render_id)["qc"]["publishable"] is False
+    assert link(http, admin, render_id, "download").json()["filename"].startswith("INTERNAL-TEST-")
+    refused = http.put(verify_url(job), json=CONFIRM, headers=headers(admin))
+    assert refused.status_code == 409 and "cannot be verified" in refused.text
+    with database() as connection:  # even a row written behind the API's back does not help
+        connection.execute("INSERT INTO studio_listing_verifications (property_id, property_version, evidence, "
+                           "verified_by) VALUES (%s, %s, 'site_visit', %s)",
+                           (job["property_id"], job["property_version"], admin["id"]))
+    assert http.get(verify_url(job), headers=headers(admin)).json()["verified"] is False
+
+
+def test_real_listing_is_publishable_only_after_confirmation(database, http, storage, official, fake_render,
+                                                             real_listing):
+    agent, admin, _, job = real_listing
+    claim, outcome = render_once(database, storage, official, job["id"])
+    assert outcome == "awaiting_review" and fake_render["blocked"] == provenance.NOT_VERIFIED
+    assert render_row(database, claim.attempt_id)["qc"]["publishable"] is False
+
+    url = verify_url(job)
+    assert http.put(url, json=CONFIRM).status_code == 401
+    assert http.put(url, json=CONFIRM, headers=headers(agent)).status_code == 403
+    for bad in ({**CONFIRM, "facts_checked": False}, {**CONFIRM, "evidence": "trust me"}, {}):
+        assert http.put(url, json=bad, headers=headers(admin)).status_code == 422
+    state = http.put(url, json=CONFIRM, headers=headers(admin))
+    assert state.status_code == 200 and state.json()["verified"] is True
+    assert render_row(database, claim.attempt_id)["qc"]["publishable"] is False  # the old reel keeps its banner
+
+    version = job_row(database, job["id"])["version"]
+    http.post(f"/staff/marketing/renders/{claim.attempt_id}/reject", json={"version": version, "regenerate": True},
+              headers=headers(admin))
+    claim, outcome = render_once(database, storage, official, job["id"])
+    assert outcome == "awaiting_review" and fake_render["blocked"] is None
+    opened = link(http, admin, claim.attempt_id, "download").json()
+    assert opened["internal_test"] is False and opened["filename"].startswith("leia-")
+
+    # Withdrawing the confirmation blocks approval, new links and links already issued.
+    assert http.delete(url, headers=headers(admin)).json()["verified"] is False
+    assert link(http, admin, claim.attempt_id).status_code == 409
+    assert http.get(opened["url"]).status_code == 404
+    version = job_row(database, job["id"])["version"]
+    assert http.post(f"/staff/marketing/renders/{claim.attempt_id}/approve", json={"version": version},
+                     headers=headers(admin)).status_code == 409
+    listed = http.get(f"/staff/marketing/jobs/{job['id']}/renders", headers=headers(admin)).json()
+    assert listed[0]["publishable"] is False
+
+
+def test_confirmation_withdrawn_during_render_fails_the_attempt(database, http, storage, official, fake_render,
+                                                                real_listing):
+    _, admin, _, job = real_listing
+    assert http.put(verify_url(job), json=CONFIRM, headers=headers(admin)).status_code == 200
+    _, outcome = render_once(database, storage, official, job["id"], hooks={
+        "before_commit": lambda: http.delete(verify_url(job), headers=headers(admin))})
+    assert outcome == "failed" and "not verified" in job_row(database, job["id"])["last_error"]
+
+
+def test_confirmation_needs_a_current_admin_this_version_and_the_migration(database, http, real_listing):
+    _, admin, _, job = real_listing
+    http.put(verify_url(job), json=CONFIRM, headers=headers(admin))
+
+    def problem(version=job["property_version"]):
+        with database() as connection, connection.cursor() as cursor:
+            return provenance.publication_problem(cursor, job["property_id"], version, job["property_snapshot"])
+
+    assert problem() is None
+    assert problem(job["property_version"] + 1) == provenance.NOT_VERIFIED
+    with database() as connection, connection.cursor() as cursor:  # before migration 022: nothing is verified
+        cursor.execute("ALTER TABLE studio_listing_verifications RENAME TO hidden_verifications")
+        assert provenance.publication_problem(cursor, job["property_id"], job["property_version"],
+                                              job["property_snapshot"]) == provenance.NOT_VERIFIED
+        connection.rollback()
+    with database() as connection:
+        connection.execute("UPDATE users SET role = 'agent' WHERE id = %s", (admin["id"],))
+    assert problem() == provenance.NOT_VERIFIED
+
+
+@pytest.mark.parametrize("port", [55432, 55433])
+def test_demo_seed_refuses_owner_os_ports(monkeypatch, port):
+    import studio_demo
+
+    monkeypatch.setenv("STUDIO_STORAGE", "local")
+    monkeypatch.setenv("DATABASE_URL", f"postgresql://postgres@127.0.0.1:{port}/leia_studio_demo")
+    with pytest.raises(SystemExit, match="Owner OS"):
+        studio_demo.check_target()
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55650/leia_studio_demo")
+    studio_demo.check_target()

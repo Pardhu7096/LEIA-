@@ -222,6 +222,68 @@ async function loadMetrics() {
   ].join(" · ");
 }
 
+async function showVerification(job) {
+  const path = `${marketing}/jobs/${encodeURIComponent(job.id)}/verification`;
+  const state = await request(path);
+  const section = element("section");
+  section.append(element("h4", "Publication check"));
+  const status = element("p", state.verified
+    ? `Real listing confirmed by ${state.verified_by}. New renders can be published after approval.`
+    : `Reels stay internal tests: ${state.problem}.`);
+  status.className = state.verified ? "muted" : "warning";
+  section.append(status);
+  if (state.verified) {
+    section.append(actionButton("Withdraw confirmation", async () => {
+      if (!window.confirm("Withdraw it? Reels made without the test banner can no longer be opened.")) return;
+      await request(path, { method: "DELETE" });
+      await reloadJob(job.id);
+    }, true));
+  } else if (state.can_verify) {
+    const form = element("form");
+    const boxes = [
+      ["property_is_real", "This is a real property, and we may market it."],
+      ["media_is_authentic", "The photos and video show this property."],
+      ["facts_checked", "I checked the price, area, location and other facts."],
+    ].map(([name, text]) => {
+      const label = element("label");
+      label.className = "check";
+      const box = element("input");
+      box.type = "checkbox";
+      box.name = name;
+      box.required = true;
+      label.append(box, ` ${text}`);
+      form.append(label);
+      return box;
+    });
+    const label = element("label", "How was it checked? ");
+    const evidence = element("select");
+    evidence.required = true;
+    for (const [value, text] of [["", "Choose"], ["site_visit", "Site visit"], ["owner_documents", "Owner documents"],
+      ["site_visit_and_documents", "Site visit and documents"]]) {
+      const option = element("option", text);
+      option.value = value;
+      evidence.append(option);
+    }
+    label.append(evidence);
+    const button = element("button", "Confirm real listing");
+    form.append(label, button);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      run(button, async () => {
+        const body = Object.fromEntries(boxes.map((box) => [box.name, box.checked]));
+        await request(path, {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...body, evidence: evidence.value }),
+        });
+        message("Listing confirmed. Render the reel again to remove the test banner.");
+        await reloadJob(job.id);
+      });
+    });
+    section.append(form);
+  }
+  details.append(section);
+}
+
 async function renderJob(job) {
   const snapshot = job.property_snapshot;
   const attached = snapshot.media?.some((file) => file.kind === "walkthrough");
@@ -244,6 +306,7 @@ async function renderJob(job) {
     }));
     details.append(button);
   }
+  await showVerification(job);
   await showRenders(job);
   details.hidden = false;
 }

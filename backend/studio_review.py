@@ -12,6 +12,10 @@ verified phone has not changed. Links expire after ``LINK_TTL_SECONDS`` (5 min).
 An R2 presigned URL cannot be revoked, so it stays usable for at most 5 minutes
 after a listing is withdrawn; local links re-check eligibility on every fetch.
 Approval is not publishing: posting stays manual.
+
+A reel counts as publishable only while its listing version is verified (see
+``studio_provenance``). This is re-checked on every list, approval and link; a
+reel without the banner whose listing is not verified cannot be approved or opened.
 """
 
 from __future__ import annotations
@@ -29,7 +33,8 @@ from psycopg import sql
 from auth import require_admin, require_staff
 from database import get_connection
 from marketing_jobs import JobConflict, JobNotFound, read_job, scope, transition
-from studio_eligibility import media_problem, phone_problem
+from studio_eligibility import listing_problem, media_problem, phone_problem
+from studio_provenance import publication_problem, unconfirmable_problem, verification
 from studio_render.storage_keys import parse_render_key
 from studio_storage import LINK_TTL_SECONDS, LocalStorage, StorageError, disposition, get_storage, verify_local
 
@@ -73,6 +78,15 @@ class Reject(BaseModel):
 class JobVersion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: int = Field(ge=1, le=2147483647)
+
+
+class VerifyListing(BaseModel):
+    """Every statement must be confirmed explicitly; there are no defaults."""
+    model_config = ConfigDict(extra="forbid")
+    property_is_real: Literal[True]
+    media_is_authentic: Literal[True]
+    facts_checked: Literal[True]
+    evidence: Literal["site_visit", "owner_documents", "site_visit_and_documents"]
 
 
 class LinkRequest(BaseModel):
@@ -121,7 +135,16 @@ def eligibility(cursor, render) -> str | None:
         return "This listing changed after the reel was rendered."
     snapshot = row["snapshot"] or {}
     return (phone_problem(cursor, row["property_id"], snapshot)
-            or media_problem(cursor, row["property_id"], snapshot))
+            or media_problem(cursor, row["property_id"], snapshot)
+            or _unverified(cursor, render, snapshot))
+
+
+def _unverified(cursor, render, snapshot) -> str | None:
+    """A reel rendered as publishable (no banner) needs a listing that is verified right now."""
+    if not render["publishable"]:
+        return None
+    problem = publication_problem(cursor, render["property_id"], render["property_version"], snapshot)
+    return f"This reel cannot be published: {problem}." if problem else None
 
 
 @router.get("/studio/environment")
@@ -143,7 +166,73 @@ def list_renders(job_id: UUID, response: Response, user=Depends(require_staff)):
                        WHERE r.job_id = %s AND {} ORDER BY r.attempt_no DESC;""").format(
                 RENDER_FIELDS, condition),
             (job_id, *params)).fetchall()
+        if any(row["publishable"] for row in rows):
+            snapshot = cursor.execute("SELECT property_snapshot AS s FROM public.marketing_jobs WHERE id = %s;",
+                                      (job_id,)).fetchone()["s"]
+            for row in rows:
+                problem = _unverified(cursor, row, snapshot)
+                if problem:
+                    row["publishable"], row["qc_verdict"] = False, problem
     return rows
+
+
+def _verification_state(cursor, job) -> dict:
+    found = verification(cursor, job["property_id"], job["property_version"])
+    problem = publication_problem(cursor, job["property_id"], job["property_version"], job["property_snapshot"])
+    return {"verified": problem is None, "problem": problem,
+            "can_verify": unconfirmable_problem(cursor, job["property_id"], job["property_snapshot"]) is None,
+            **(found or {"evidence": None, "verified_at": None, "verified_by": None})}
+
+
+def _verification_job(cursor, job_id):
+    job = cursor.execute("""SELECT id, property_id, property_version, property_snapshot
+                            FROM public.marketing_jobs WHERE id = %s;""", (job_id,)).fetchone()
+    if job is None:
+        raise HTTPException(404, "Marketing job not found.")
+    return job
+
+
+@router.get("/jobs/{job_id}/verification")
+def get_verification(job_id: UUID, response: Response, user=Depends(require_admin)):
+    response.headers.update(NO_STORE)
+    with get_connection() as connection, connection.cursor() as cursor:
+        return _verification_state(cursor, _verification_job(cursor, job_id))
+
+
+@router.put("/jobs/{job_id}/verification")
+def verify_listing(job_id: UUID, payload: VerifyListing, response: Response, user=Depends(require_admin)):
+    """An admin confirms this approved listing version is real. Fictional data is always refused."""
+    response.headers.update(NO_STORE)
+    with get_connection() as connection, connection.cursor() as cursor:
+        job = _verification_job(cursor, job_id)
+        problem = (listing_problem(cursor, job["property_id"], job["property_version"])
+                   or unconfirmable_problem(cursor, job["property_id"], job["property_snapshot"]))
+        if problem:
+            raise HTTPException(409, f"This listing cannot be verified: {problem}.")
+        if cursor.execute("SELECT to_regclass('public.studio_listing_verifications') AS t;").fetchone()["t"] is None:
+            raise HTTPException(503, "Listing verification is not set up yet (migration 022).")
+        cursor.execute(
+            """INSERT INTO public.studio_listing_verifications (property_id, property_version, evidence, verified_by)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (property_id, property_version) DO UPDATE
+               SET evidence = EXCLUDED.evidence, verified_by = EXCLUDED.verified_by,
+                   verified_at = clock_timestamp(), revoked_at = NULL, revoked_by = NULL;""",
+            (job["property_id"], job["property_version"], payload.evidence, user["id"]))
+        return _verification_state(cursor, job)
+
+
+@router.delete("/jobs/{job_id}/verification")
+def revoke_verification(job_id: UUID, response: Response, user=Depends(require_admin)):
+    """Takes effect at once: reels without the banner can no longer be approved or opened."""
+    response.headers.update(NO_STORE)
+    with get_connection() as connection, connection.cursor() as cursor:
+        job = _verification_job(cursor, job_id)
+        if cursor.execute("SELECT to_regclass('public.studio_listing_verifications') AS t;").fetchone()["t"]:
+            cursor.execute(
+                """UPDATE public.studio_listing_verifications SET revoked_at = clock_timestamp(), revoked_by = %s
+                   WHERE property_id = %s AND property_version = %s AND revoked_at IS NULL;""",
+                (user["id"], job["property_id"], job["property_version"]))
+        return _verification_state(cursor, job)
 
 
 def _job_for_update(cursor, job_id):

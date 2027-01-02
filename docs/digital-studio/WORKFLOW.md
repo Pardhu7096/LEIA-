@@ -79,6 +79,39 @@ Tests: `backend/tests/test_studio_worker.py`.
   `replace: true` marks the old one `superseded` in the same transaction.
 - Downloads of placeholder renders are named `INTERNAL-TEST-…mp4`.
 
+## Publication safeguard (migration 022)
+
+A reel is publishable only when **all** of these hold. Otherwise every frame carries
+the red `INTERNAL TEST · NOT FOR PUBLICATION` banner, QC stores `publishable: false`
+with the reason in `publication_block`, and the download is named `INTERNAL-TEST-…`.
+
+1. An admin confirmed this exact listing version in `/studio/` (**Publication check**):
+   real property, authentic photos and video, facts checked, and how. There is no default,
+   and CRM approval does not count. A new listing version needs a new confirmation.
+2. Nothing marks the data as fictional. These can never be confirmed: pipeline fixtures; a
+   database whose name contains demo, test, synthetic, sandbox, fixture or preview; words
+   such as TEST, demo, sample or fictional in the title, place, builder or agent name;
+   dummy phone numbers; listings or confirmations by accounts on reserved e-mail domains.
+3. The logo is not a placeholder, the voice is not silent and QC passed.
+
+The logo and footage can only make a reel less publishable, never more. The check runs
+before rendering, again when the render is committed, and on every list, approval, link
+and local download. Withdrawing a confirmation blocks existing reels made without the
+banner at once (an R2 link already issued lasts up to 5 minutes). Before migration 022
+is applied, nothing is publishable. The `studio_render` command line never makes a
+publishable reel.
+
+The safeguard relies on an honest confirmation: it cannot tell that a believable
+invented listing is false if an admin confirms it.
+
+| Endpoint (admin) | Effect |
+|---|---|
+| `GET /staff/marketing/jobs/{id}/verification` | current state and reason |
+| `PUT /staff/marketing/jobs/{id}/verification` | confirm; all three statements must be `true`, plus `evidence` |
+| `DELETE /staff/marketing/jobs/{id}/verification` | withdraw |
+
+After confirming, render again: a reel made before keeps its banner.
+
 ## Link lifetime
 
 Links last **5 minutes** (`LINK_TTL_SECONDS = 300`), are generated only after the
@@ -104,16 +137,21 @@ rupees this month. The worker writes one JSON line per event to stdout
 Prerequisites: FFmpeg and fonts as in [REEL_MVP.md](REEL_MVP.md), PostgreSQL 18
 binaries, Git Bash. Nothing here touches staging or R2.
 
+**Ports.** On the LEIA computer, 55432 and 55433 belong to Owner OS (55433 is its live
+database). Never use them here; `studio_demo.py` refuses both. If step 1 reports that
+55650 is in use, stop and pick another free port for every command below.
+
 ```bash
-# 1. Disposable PostgreSQL on 127.0.0.1:55433 (trust auth, scratch folder)
+# 1. Disposable PostgreSQL on 127.0.0.1:55650 (trust auth, scratch folder)
 BIN="/c/Program Files/PostgreSQL/18/bin"; PG=/d/LEIA-studio-tools/pg-demo
+"$BIN/pg_isready.exe" -h 127.0.0.1 -p 55650 && echo "STOP: port 55650 is in use"
 "$BIN/initdb.exe" -D $PG -U postgres -A trust -E UTF8 --no-locale
-"$BIN/pg_ctl.exe" -D $PG -o "-p 55433 -c listen_addresses=127.0.0.1" -l $PG.log start
-"$BIN/psql.exe" -h 127.0.0.1 -p 55433 -U postgres -c "CREATE DATABASE leia_studio_demo;"
+"$BIN/pg_ctl.exe" -D $PG -o "-p 55650 -c listen_addresses=127.0.0.1" -l $PG.log start
+"$BIN/psql.exe" -h 127.0.0.1 -p 55650 -U postgres -c "CREATE DATABASE leia_studio_demo;"
 
 # 2. Environment (local only)
 cd /d/LEIA-studio/backend
-export DATABASE_URL=postgresql://postgres@127.0.0.1:55433/leia_studio_demo \
+export DATABASE_URL=postgresql://postgres@127.0.0.1:55650/leia_studio_demo \
   STUDIO_STORAGE=local STUDIO_LOCAL_STORAGE_DIR=D:/LEIA-studio-tools/demo/storage \
   JWT_SECRET=local-demo-jwt-secret-not-for-production-0123456789 GROQ_API_KEY=local-demo-not-real \
   LEIA_DB_POOL_ENABLED=0 \
@@ -208,8 +246,8 @@ Tested on a disposable database: rollback leaves 015 intact, and re-running
 ## Tests
 
 ```bash
-"$BIN/psql.exe" -h 127.0.0.1 -p 55433 -U postgres -c "CREATE DATABASE leia_studio_worker_test;"
-TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55433/leia_studio_worker_test \
+"$BIN/psql.exe" -h 127.0.0.1 -p 55650 -U postgres -c "CREATE DATABASE leia_studio_worker_test;"
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55650/leia_studio_worker_test \
   $PY -m pytest tests/test_studio_worker.py -q
 ```
 
